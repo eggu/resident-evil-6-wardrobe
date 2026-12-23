@@ -1,0 +1,575 @@
+// The Wardrobe tab's Costume preset rows (RE5 Wardrobe's presets_draw): a costume's named looks in
+// Wardrobe\_presets\<Character>\<Costume>.ini, each with every choice made for it (mod, outfit, figure, wear, parts,
+// tints, stockings: presets.h). Choosing one applies it; the rows below then edit that look, and Save puts it back
+// into the preset. The Stockings section's own presets (Wardrobe\_presets\Stockings.ini) are shared by every costume. Random, Save as, Delete,
+// Export and Import (the clipboard) as in RE5, and "(shuffle)": another preset at every load of the costume (its body
+// archive opened again, mods.cpp), shown at once by the live textures.
+#include <algorithm>
+#include <cfloat>
+#include <cstdlib>
+#include <cstring>
+#include "briefs.h"
+#include "figure.h"
+#include "imgui.h"
+#include "presets.h"
+#include "wear.h"
+#include "ui_flow.h"
+#include "ui_text.h"
+#include "wardrobe.h"
+
+void parts_panel_reload();
+void figure_panel_reload();
+struct PresetUI {
+    std::string selected, status, deleteName; // selected: a preset name, or empty (none)
+    char name[64] = "";
+    std::string drawn, drawnStocking; // the preset and the stocking preset "(shuffle)" put on last
+    unsigned checked = 0, opens = 0;
+    bool modified = false, loaded = false, opensSeen = false;
+};
+static std::map<int, PresetUI> editors; // render thread
+static unsigned frame;
+static const char *const kStockingPreset = "Stocking preset"; // [Stocking preset] "Helena/Omake01=(shuffle)"
+
+static std::wstring wide_utf8(const std::string &s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+static std::string key_of(int character, uint8_t costume) {
+    const CostumeInfo *info = find_costume(character, costume);
+    return std::string(kCharacterInfo[character].key) + "/" + (info ? info->suffix : "");
+}
+bool stockings_shuffled(int character, uint8_t costume) { return ini_get(kStockingPreset, key_of(character, costume)) == kPresetShuffle; }
+void end_stocking_shuffle(int character, uint8_t costume) { ini_put(kStockingPreset, key_of(character, costume), nullptr); }
+// The [Preset] key and the presets file: the costume's (a preset holds the mod worn, so not one list per mod).
+// ponytail: presets kept per mod ("<Costume> @ <mod>.ini", never released) are not read.
+static std::string look_key(int character, uint8_t costume) { return key_of(character, costume); }
+static std::wstring presets_folder() { return game_folder() + L"Wardrobe\\_presets"; } // made by write_section
+static std::wstring presets_file(int character, uint8_t costume) {
+    std::wstring dir = presets_folder() + L"\\" + wide_utf8(kCharacterInfo[character].key);
+    const CostumeInfo *info = find_costume(character, costume);
+    return dir + L"\\" + wide_utf8(info ? info->suffix : "") + L".ini";
+}
+static bool read_section(const std::wstring &file, const std::string &section, std::vector<std::string> &lines) {
+    std::vector<wchar_t> data(32768);
+    DWORD n = GetPrivateProfileSectionW(wide_utf8(section).c_str(), data.data(), (DWORD)data.size(), file.c_str());
+    if (n >= data.size() - 2)
+        return false;
+    lines.clear();
+    for (const wchar_t *p = data.data(); *p; p += wcslen(p) + 1)
+        lines.push_back(utf8(p));
+    return true;
+}
+// The section names of the presets files, kept for a second: the panel lists them every frame. Forgotten at a write.
+struct KeptNames {
+    DWORD at;
+    std::vector<std::string> names;
+};
+static std::map<std::wstring, KeptNames> keptNames; // render thread
+static bool write_section(const std::wstring &file, const std::string &section, const std::vector<std::string> &lines) {
+    CreateDirectoryW(presets_folder().c_str(), nullptr);
+    CreateDirectoryW(file.substr(0, file.find_last_of(L'\\')).c_str(), nullptr);
+    keptNames.clear();
+    std::wstring data;
+    for (const auto &line : lines)
+        data += wide_utf8(line) + L'\0';
+    data += L'\0';
+    return data.size() <= 32766 && WritePrivateProfileSectionW(wide_utf8(section).c_str(), data.c_str(), file.c_str()) != 0;
+}
+// The presets that come with Wardrobe for a costume: "<Costume>.samples.ini" beside the user's "<Costume>.ini" (an
+// update replaces it; the user's file is never shipped). Listed after the user's own; Save writes a copy into the
+// user's file, which then shows instead; Delete is for the user's own (RE5 Wardrobe's sample presets).
+static std::wstring samples_file(const std::wstring &file) { return file.substr(0, file.size() - 4) + L".samples.ini"; }
+static bool delete_section(const std::wstring &file, const std::string &section) {
+    keptNames.clear();
+    return WritePrivateProfileStringW(wide_utf8(section).c_str(), nullptr, nullptr, file.c_str()) != 0;
+}
+static std::vector<std::string> section_names(const std::wstring &file) {
+    auto kept = keptNames.find(file);
+    if (kept != keptNames.end() && GetTickCount() - kept->second.at < 1000)
+        return kept->second.names;
+    std::vector<wchar_t> names(32768);
+    DWORD n = GetPrivateProfileSectionNamesW(names.data(), (DWORD)names.size(), file.c_str());
+    std::vector<std::string> list;
+    if (n < names.size() - 2)
+        for (const wchar_t *p = names.data(); *p; p += wcslen(p) + 1)
+            list.push_back(utf8(p));
+    keptNames[file] = {GetTickCount(), list};
+    return list;
+}
+static std::vector<std::string> preset_names(const std::wstring &file) {
+    std::vector<std::string> list = section_names(file);
+    for (const std::string &s : section_names(samples_file(file)))
+        if (std::find(list.begin(), list.end(), s) == list.end())
+            list.push_back(s);
+    return list;
+}
+static bool own_preset(const std::wstring &file, const std::string &name) {
+    std::vector<std::string> own = section_names(file);
+    return std::find(own.begin(), own.end(), name) != own.end();
+}
+static std::vector<std::string> lines_of(const IniRows &rows) {
+    std::vector<std::string> out;
+    for (const auto &r : rows)
+        out.push_back(r.first + "=" + r.second);
+    return out;
+}
+static IniRows rows_of(const std::vector<std::string> &lines) {
+    IniRows out;
+    for (const auto &l : lines) {
+        std::string k, v;
+        if (ini_pair(l, k, v))
+            out.emplace_back(k, v);
+    }
+    return out;
+}
+// The costume's look now, as a preset: every choice.
+static std::string ini_or(const char *section, const std::string &key, const char *otherwise) {
+    std::string v = ini_get(section, key);
+    return v.empty() ? otherwise : v;
+}
+static PresetSnapshot current(int character, uint8_t costume) {
+    const CostumeInfo *info = find_costume(character, costume);
+    PresetSnapshot s;
+    std::map<int, std::string> mods = mod_choices();
+    auto mod = mods.find(character << 8 | costume);
+    s.mod = mod == mods.end() ? kPresetModOriginal : mod->second;
+    std::string key = outfit_format(character, costume);
+    s.outfit = ini_or("Outfit", key, kPresetOwnOutfit);
+    s.figure = ini_or("Figure", key, kPresetPlainFigure);
+    if (briefs::Steps steps; briefs_worn(character, costume, steps))
+        s.briefs = ini_or("Briefs", key, kPresetOwnBriefs);
+    s.wear = ini_or("Wear", key, kPresetGameWear);
+    std::string tag = look_tag(character, costume);
+    s.parts = lines_of(ini_rows(parts_section(kCharacterInfo[character].key, info->suffix) + tag));
+    s.tints = lines_of(ini_rows(tint_section(kCharacterInfo[character].key, info->suffix) + tag));
+    s.stocking = ini_get(kStockingSection, key_of(character, costume));
+    return s;
+}
+// The preset's mod, outfit, figure and wear into the INI (unsaved), each checked: one that no longer fits (a mod not
+// installed) is left as it is and named in `skipped`. True when any of them changed.
+static bool apply_choices(int character, uint8_t costume, const PresetSnapshot &want, std::string &skipped) {
+    PresetSnapshot was = current(character, costume);
+    std::string key = outfit_format(character, costume);
+    bool briefsChanged = false;
+    auto skip = [&](const char *what) { skipped += (skipped.empty() ? "" : ", ") + std::string(what); };
+    if (want.mod && want.mod != was.mod) {
+        bool known = *want.mod == kPresetModOriginal || *want.mod == kModShuffle;
+        for (const Variant &v : mod_variants())
+            known |= v.name == *want.mod && variant_covers(v, character, costume);
+        if (known)
+            set_mod_selection(character, costume, *want.mod == kPresetModOriginal ? "" : *want.mod);
+        else
+            skip(T("mod", "모드"));
+    }
+    if (want.outfit && want.outfit != was.outfit) {
+        std::string v = *want.outfit == kPresetOwnOutfit ? "" : *want.outfit;
+        ini_put("Outfit", key, v.empty() ? nullptr : &v);
+        int donor;
+        uint8_t donorCostume;
+        if (!v.empty() && !outfit_choice(character, costume, donor, donorCostume)) // not a pair (or mod) this costume can wear
+            ini_put("Outfit", key, *was.outfit == kPresetOwnOutfit ? nullptr : &*was.outfit), skip(T("outfit", "옷"));
+    }
+    figure::Figure f;
+    if (want.figure && want.figure != was.figure) {
+        if (*want.figure == kPresetPlainFigure || figure::parse(*want.figure, f))
+            ini_put("Figure", key, *want.figure == kPresetPlainFigure ? nullptr : &*want.figure);
+        else
+            skip(T("figure", "체형"));
+    }
+    briefs::Look look;
+    if (want.briefs && *want.briefs != ini_or("Briefs", key, kPresetOwnBriefs)) { // the mod that has them may have come with this preset
+        if (*want.briefs == kPresetOwnBriefs || briefs::parse(*want.briefs, look))
+            ini_put("Briefs", key, *want.briefs == kPresetOwnBriefs ? nullptr : &*want.briefs), briefsChanged = true;
+        else
+            skip(T("briefs", "팬티"));
+    }
+    int state;
+    if (want.wear && want.wear != was.wear) {
+        if (*want.wear == kPresetGameWear || wear::parse_state(*want.wear, state))
+            ini_put("Wear", key, *want.wear == kPresetGameWear ? nullptr : &*want.wear);
+        else
+            skip(T("wear", "손상"));
+    }
+    PresetSnapshot now = current(character, costume);
+    return briefsChanged || now.mod != was.mod || now.outfit != was.outfit || now.figure != was.figure || now.wear != was.wear;
+}
+// shuffled: a preset drawn after a load; a change to the body shows at the next load, so the open figure is not loaded
+// again (that load would draw again)
+static void apply_snapshot(int character, uint8_t costume, const PresetSnapshot &want, const std::string &name, std::string &status, bool shuffled = false) {
+    const CostumeInfo *info = find_costume(character, costume);
+    std::string skipped;
+    bool body = apply_choices(character, costume, want, skipped);
+    std::string tag = look_tag(character, costume); // the mod the preset put on: its sections
+    ini_replace(parts_section(kCharacterInfo[character].key, info->suffix) + tag, rows_of(want.parts));
+    ini_replace(tint_section(kCharacterInfo[character].key, info->suffix) + tag, rows_of(want.tints));
+    if (!shuffled) // chosen by hand: with its own stockings
+        end_stocking_shuffle(character, costume);
+    ini_put(kStockingSection, key_of(character, costume), want.stocking.empty() ? nullptr : &want.stocking);
+    save_settings();
+    parts_panel_reload();
+    stockings_panel_reload();
+    figure_panel_reload();
+    if (body) {
+        rebuild_redirects(); // also parts_changed
+        if (!shuffled)
+            figure_viewer_reload();
+    } else
+        parts_changed();
+    status = name.empty() ? T("Back to the costume as it comes.", "의상을 원래대로 되돌렸습니다.") : T("Applied ", "적용: ") + name + T(".", "");
+    if (!skipped.empty())
+        status += T(" Not available here, left as it was: ", " 여기서 쓸 수 없어 그대로 둠: ") + skipped + T(".", "");
+    log_line(("Preset " + key_of(character, costume) + ": " + status).c_str());
+}
+static bool read_preset(const std::wstring &file, const std::string &name, PresetSnapshot &out) {
+    std::vector<std::string> lines;
+    return read_section(own_preset(file, name) ? file : samples_file(file), name, lines) && preset_decode(lines, out);
+}
+static void choose(int character, uint8_t costume, PresetUI &ui, const std::string &selected) {
+    ui.selected = selected, ui.checked = 0;
+    ini_put("Preset", look_key(character, costume), selected.empty() ? nullptr : &selected);
+    save_settings();
+}
+static void pick(int character, uint8_t costume, PresetUI &ui, const std::string &name) {
+    std::wstring file = presets_file(character, costume);
+    PresetSnapshot want;
+    if (!name.empty() && !read_preset(file, name, want)) {
+        ui.status = T("Invalid or oversized preset; nothing applied.", "프리셋이 잘못되었거나 너무 큽니다. 적용하지 않았습니다.");
+        return;
+    }
+    choose(character, costume, ui, name);
+    if (!name.empty())
+        snprintf(ui.name, sizeof ui.name, "%s", name.c_str());
+    apply_snapshot(character, costume, want, name, ui.status);
+}
+static bool save(int character, uint8_t costume, const std::string &name, std::string &status) {
+    std::vector<std::string> lines = preset_encode(current(character, costume));
+    PresetSnapshot check;
+    if (!preset_decode(lines, check) || !write_section(presets_file(character, costume), name, lines))
+        return status = T("Could not save ", "저장하지 못함: ") + name + T(".", ""), false;
+    status = T("Saved ", "저장: ") + name + T(".", "");
+    log_line(("Preset " + key_of(character, costume) + ": " + status).c_str());
+    return true;
+}
+static void export_preset(int character, uint8_t costume, PresetUI &ui) {
+    SharedPreset preset{key_of(character, costume), ui.selected, {}}, check;
+    if (!read_preset(presets_file(character, costume), preset.name, preset.look))
+        return void(ui.status = T("Could not read the saved preset.", "저장된 프리셋을 읽지 못했습니다."));
+    std::string text = preset_share_encode(preset);
+    ImGui::SetClipboardText(text.c_str());
+    const char *copied = ImGui::GetClipboardText();
+    ui.status = copied && preset_share_decode(copied, check) && text == preset_share_encode(check) ? T("Copied ", "클립보드에 복사: ") + preset.name + T(" to the clipboard.", "")
+                                                                                                    : T("Could not copy the preset to the clipboard.", "프리셋을 클립보드에 복사하지 못했습니다.");
+}
+static void import_preset(int character, uint8_t costume, PresetUI &ui) {
+    const char *text = ImGui::GetClipboardText();
+    SharedPreset preset;
+    if (!text || !preset_share_decode(text, preset))
+        return void(ui.status = T("The clipboard does not contain a valid Wardrobe preset.", "클립보드에 올바른 Wardrobe 프리셋이 없습니다."));
+    if (preset.costume != key_of(character, costume))
+        return void(ui.status = T("Select the matching character and costume before importing.", "가져오기 전에 맞는 캐릭터와 의상을 고르세요."));
+    std::wstring file = presets_file(character, costume);
+    std::vector<std::string> existing = preset_names(file);
+    std::string name = preset.name;
+    for (size_t i = 2; std::find_if(existing.begin(), existing.end(), [&](const std::string &o) { return lower(o) == lower(name); }) != existing.end(); i++)
+        name = preset.name.substr(0, sizeof ui.name - 8) + " (" + std::to_string(i) + ")";
+    if (!write_section(file, name, preset_encode(preset.look)))
+        return void(ui.status = T("Could not save the imported preset.", "가져온 프리셋을 저장하지 못했습니다."));
+    choose(character, costume, ui, name);
+    snprintf(ui.name, sizeof ui.name, "%s", name.c_str());
+    apply_snapshot(character, costume, preset.look, name, ui.status);
+}
+
+static void row() {
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::TableNextColumn();
+}
+// Whether "(shuffle)" draws a preset: [Preset shuffle off] "Helena/Omake01|<preset>=1" leaves it out (RE5's ticks);
+// [Stocking shuffle off] is the same for the stocking presets, a costume's own choice though the presets are shared.
+static const char *const kLooksOff = "Preset shuffle off", *const kStockingsOff = "Stocking shuffle off";
+static std::string shuffle_off_key(int character, uint8_t costume, const std::string &name) { return key_of(character, costume) + "|" + name; }
+static bool preset_in_shuffle(const char *off, int character, uint8_t costume, const std::string &name) {
+    return ini_get(off, shuffle_off_key(character, costume, name)).empty();
+}
+static std::vector<std::string> shuffle_pool(const char *off, int character, uint8_t costume, const std::vector<std::string> &list) {
+    std::vector<std::string> out;
+    for (const std::string &n : list)
+        if (preset_in_shuffle(off, character, costume, n))
+            out.push_back(n);
+    return out;
+}
+static void shuffle_box(const char *off, int character, uint8_t costume, const std::string &name) { // before each preset in the list
+    bool on = preset_in_shuffle(off, character, costume, name);
+    if (ImGui::Checkbox("##inShuffle", &on)) {
+        std::string one = "1";
+        ini_put(off, shuffle_off_key(character, costume, name), on ? nullptr : &one);
+        save_settings();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", T("Included in (shuffle). Untick to leave it out.", "(shuffle)에 들어갑니다. 빼려면 체크를 끄세요."));
+    ImGui::SameLine();
+}
+void presets_draw(int character, uint8_t costume, bool) {
+    PresetUI &ui = editors[character << 8 | costume];
+    std::wstring file = presets_file(character, costume);
+    if (!ui.loaded) {
+        ui.selected = ini_get("Preset", look_key(character, costume)), ui.loaded = true;
+        snprintf(ui.name, sizeof ui.name, "%s", ui.selected.c_str());
+    }
+    std::vector<std::string> list = preset_names(file);
+    bool named = std::find(list.begin(), list.end(), ui.selected) != list.end(), shuffle = ui.selected == kPresetShuffle;
+    if (!shuffle && ++frame - ui.checked >= 30) { // whether the costume still looks as chosen (reads a file: not every frame)
+        PresetSnapshot saved, now = current(character, costume);
+        bool unread = named && !read_preset(file, ui.selected, saved);
+        if (stockings_shuffled(character, costume))
+            saved.stocking = now.stocking; // drawn, not edited
+        ui.modified = unread || preset_differs(saved, now);
+        ui.checked = frame;
+    }
+    ImGui::PushID("presets");
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text(T("Costume preset (%d)", "의상 프리셋 (%d)"), (int)list.size());
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", T("Every choice for this costume: mod, outfit, figure, wear, parts, tints and stockings.",
+                                  "이 의상의 모든 선택: 모드, 옷, 체형, 손상, 파츠, 색, 스타킹."));
+    ImGui::TableNextColumn();
+    ImGui::SetNextItemWidth(-(button_width(T("Random", "무작위")) + ImGui::GetStyle().ItemSpacing.x));
+    std::string shown = shuffle ? std::string(kPresetShuffle) + (ui.drawn.empty() ? "" : ": " + ui.drawn)
+                        : ui.selected.empty() || !named ? (ui.modified ? T("(unsaved)", "(저장 안 됨)") : T("(none)", "(없음)")) : ui.selected + (ui.modified ? " *" : "");
+    if (ImGui::BeginCombo("##preset", shown.c_str())) {
+        if (ImGui::Selectable(T("(none)", "(없음)"), ui.selected.empty())) // also from "(unsaved)": back to the costume as it comes
+            pick(character, costume, ui, "");
+        if (list.size() > 1 && ImGui::Selectable(kPresetShuffle, shuffle) && !shuffle)
+            choose(character, costume, ui, kPresetShuffle), ui.opensSeen = false, ui.status = T("A preset is drawn at every load of the costume; untick one in the list to leave it out.", "의상을 불러올 때마다 프리셋 하나를 뽑습니다. 목록에서 체크를 끈 프리셋은 뽑지 않습니다.");
+        for (const std::string &name : list) {
+            ImGui::PushID(name.c_str());
+            if (shuffle)
+                shuffle_box(kLooksOff, character, costume, name);
+            if (ImGui::Selectable(name.c_str(), name == ui.selected))
+                pick(character, costume, ui, name);
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(list.empty());
+    if (ImGui::Button(T("Random###prandom", "무작위###prandom")))
+        pick(character, costume, ui, preset_random(list, ui.selected, (unsigned)rand()));
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("%s", T("Chooses one of the presets at random, not the one worn now.", "지금 입은 것이 아닌 프리셋 하나를 무작위로 고릅니다."));
+    row();
+    ImGui::BeginDisabled(!named);
+    if (ImGui::Button(T("Save###save", "저장###save")) && save(character, costume, ui.selected, ui.status))
+        ui.checked = 0;
+    flow(button_width(T("Delete", "삭제")));
+    ImGui::BeginDisabled(named && !own_preset(file, ui.selected)); // a preset that comes with Wardrobe stays
+    if (ImGui::Button(T("Delete###delete", "삭제###delete"))) {
+        ui.deleteName = ui.selected;
+        ImGui::OpenPopup("###deletepreset");
+    }
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    const char *saveAs = T("Save as###saveas", "다른 이름으로 저장###saveas");
+    flow(60 + button_width(saveAs));
+    ImGui::SetNextItemWidth(-(button_width(saveAs) + ImGui::GetStyle().ItemSpacing.x));
+    ImGui::InputTextWithHint("##name", T("new preset name", "새 프리셋 이름"), ui.name, sizeof ui.name);
+    flow(button_width(saveAs));
+    ImGui::BeginDisabled(!preset_name_valid(ui.name));
+    if (ImGui::Button(saveAs) && save(character, costume, ui.name, ui.status))
+        choose(character, costume, ui, ui.name);
+    ImGui::EndDisabled();
+    row();
+    ImGui::BeginDisabled(!named);
+    if (ImGui::Button(T("Export###export", "내보내기###export")))
+        export_preset(character, costume, ui);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("%s", T("Copy the selected saved preset to the clipboard.", "고른 프리셋을 클립보드에 복사합니다."));
+    flow(button_width(T("Import###import", "가져오기###import")));
+    if (ImGui::Button(T("Import###import", "가져오기###import")))
+        import_preset(character, costume, ui);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", T("Add and apply a preset from the clipboard for this costume.", "클립보드의 프리셋을 이 의상에 추가하고 적용합니다."));
+    if (ImGui::BeginPopupModal(T("Delete preset###deletepreset", "프리셋 삭제###deletepreset"), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
+        ImGui::Text(T("Delete the preset '%s'?", "프리셋 '%s'을(를) 지울까요?"), ui.deleteName.c_str());
+        ImGui::TextUnformatted(T("The costume keeps how it looks now.", "의상은 지금 모습 그대로 남습니다."));
+        if (ImGui::Button(T("Delete###confirm", "삭제###confirm"))) {
+            if (delete_section(file, ui.deleteName)) {
+                ui.status = T("Deleted ", "삭제: ") + ui.deleteName + T(".", "");
+                if (ui.selected == ui.deleteName)
+                    choose(character, costume, ui, "");
+            } else
+                ui.status = T("Could not delete ", "삭제하지 못함: ") + ui.deleteName + T(".", "");
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(T("Cancel", "취소")))
+            ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    if (!ui.status.empty()) {
+        row();
+        ImGui::TextWrapped("%s", ui.status.c_str());
+    }
+    ImGui::PopID();
+}
+
+// Stocking presets, shared by every character, costume and outfit: Wardrobe\_presets\Stockings.ini (and the samples,
+// Stockings.samples.ini, as the costume presets'), a section each holding its Stocking= row (the [Stockings] format).
+// Choosing one makes it at once (stockings_draw applies it); Apply is for edits. A body-stocking setting on legs without a body map is left out when made (stocking_paint.h).
+static std::wstring stocking_presets_file() { return presets_folder() + L"\\Stockings.ini"; }
+static bool read_stocking_preset(const std::string &name, StockingLook &out) {
+    std::vector<std::string> lines;
+    std::wstring file = stocking_presets_file();
+    if (!read_section(own_preset(file, name) ? file : samples_file(file), name, lines))
+        return false;
+    for (const std::string &line : lines) {
+        std::string k, v;
+        if (ini_pair(line, k, v) && k == "Stocking")
+            return stocking_parse(v, out);
+    }
+    return false;
+}
+bool stocking_presets_row(int character, uint8_t costume, StockingLook &look) { // true: a preset was chosen (the look is now its)
+    PresetUI &ui = editors[character << 8 | costume];
+    bool shuffle = stockings_shuffled(character, costume);
+    static std::string chosen, status, deleting;
+    static char name[64] = "";
+    std::wstring file = stocking_presets_file();
+    std::vector<std::string> list = preset_names(file); // the user's, then the samples (Stockings.samples.ini)
+    bool listed = std::find(list.begin(), list.end(), chosen) != list.end(), changed = false;
+    bool own = listed && own_preset(file, chosen);
+    ImGui::PushID("stockingpresets");
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text(T("Preset (%d)", "프리셋 (%d)"), (int)list.size());
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", T("Stockings only, shared by every character and costume.", "스타킹만 담고, 모든 캐릭터와 의상이 함께 씁니다."));
+    ImGui::TableNextColumn();
+    const char *del = T("Delete###sdelete", "삭제###sdelete");
+    ImGui::SetNextItemWidth(-(button_width(del) + ImGui::GetStyle().ItemSpacing.x));
+    std::string shown = shuffle ? std::string(kPresetShuffle) + (ui.drawnStocking.empty() ? "" : ": " + ui.drawnStocking) : listed ? chosen : T("(choose)", "(고르기)");
+    if (ImGui::BeginCombo("##spreset", shown.c_str())) {
+        if (list.size() > 1 && ImGui::Selectable(kPresetShuffle, shuffle) && !shuffle) {
+            std::string value = kPresetShuffle;
+            ini_put(kStockingPreset, key_of(character, costume), &value);
+            save_settings();
+            ui.opensSeen = false, ui.drawnStocking.clear();
+            status = T("Stockings are drawn at every load of the costume; untick a preset in the list to leave it out.", "의상을 불러올 때마다 스타킹 하나를 뽑습니다. 목록에서 체크를 끈 프리셋은 뽑지 않습니다.");
+        }
+        for (const std::string &n : list) {
+            ImGui::PushID(n.c_str());
+            if (shuffle)
+                shuffle_box(kStockingsOff, character, costume, n);
+            if (ImGui::Selectable(n.c_str(), !shuffle && n == chosen)) {
+                StockingLook l;
+                if (read_stocking_preset(n, l)) {
+                    look = l, chosen = n, changed = true;
+                    snprintf(name, sizeof name, "%s", n.c_str());
+                    status = T("Applied ", "적용: ") + n + T(".", "");
+                } else
+                    status = T("Invalid stocking preset: ", "잘못된 스타킹 프리셋: ") + n + T(".", "");
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!own || shuffle); // a sample is not deleted
+    if (ImGui::Button(del)) {
+        deleting = chosen;
+        ImGui::OpenPopup("###deletestocking");
+    }
+    ImGui::EndDisabled();
+    row();
+    const char *saveAs = T("Save as###ssaveas", "다른 이름으로 저장###ssaveas");
+    ImGui::SetNextItemWidth(-(button_width(saveAs) + ImGui::GetStyle().ItemSpacing.x));
+    ImGui::InputTextWithHint("##sname", T("new preset name", "새 프리셋 이름"), name, sizeof name);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!preset_name_valid(name));
+    if (ImGui::Button(saveAs)) {
+        if (write_section(file, name, {"Stocking=" + stocking_format(look)}))
+            chosen = name, status = T("Saved ", "저장: ") + chosen + T(".", "");
+        else
+            status = T("Could not save ", "저장하지 못함: ") + std::string(name) + T(".", "");
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("%s", T("Saves the stockings as set here (a name in use is replaced).", "여기 설정된 스타킹을 저장합니다(같은 이름은 덮어씁니다)."));
+    if (ImGui::BeginPopupModal(T("Delete stocking preset###deletestocking", "스타킹 프리셋 삭제###deletestocking"), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
+        ImGui::Text(T("Delete the stocking preset '%s' for every costume?", "스타킹 프리셋 '%s'을(를) 모든 의상에서 지울까요?"), deleting.c_str());
+        if (ImGui::Button(T("Delete###sconfirm", "삭제###sconfirm"))) {
+            bool ok = delete_section(file, deleting);
+            status = (ok ? T("Deleted ", "삭제: ") : T("Could not delete ", "삭제하지 못함: ")) + deleting + T(".", "");
+            if (ok)
+                chosen.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(T("Cancel###scancel", "취소###scancel")))
+            ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    if (!status.empty()) {
+        row();
+        ImGui::TextWrapped("%s", status.c_str());
+    }
+    ImGui::PopID();
+    return changed;
+}
+
+// Draws the costume's next look; with its stockings on "(shuffle)" too, those drawn (stocking) go over the preset's.
+static bool draw_look(int c, uint8_t id, PresetUI &ui, const std::string &stocking) {
+    std::wstring file = presets_file(c, id);
+    std::string drawn = preset_random(shuffle_pool(kLooksOff, c, id, preset_names(file)), ui.drawn, (unsigned)rand()), status;
+    PresetSnapshot want;
+    if (drawn.empty() || !read_preset(file, drawn, want))
+        return false;
+    if (!stocking.empty())
+        want.stocking = stocking;
+    apply_snapshot(c, id, want, drawn, status, true);
+    ui.drawn = drawn, ui.status = T("Shuffle: ", "셔플: ") + status;
+    return true;
+}
+// The [Stockings] row of the stocking preset drawn next, empty: none to draw.
+static std::string draw_stocking(int c, uint8_t id, PresetUI &ui) {
+    std::string drawn = preset_random(shuffle_pool(kStockingsOff, c, id, preset_names(stocking_presets_file())), ui.drawnStocking, (unsigned)rand());
+    StockingLook look;
+    if (drawn.empty() || !read_stocking_preset(drawn, look))
+        return "";
+    ui.drawnStocking = drawn;
+    log_line(("Stocking preset " + key_of(c, id) + ": shuffle: " + drawn).c_str());
+    return stocking_format(look);
+}
+// "(shuffle)": every costume set to it draws another preset, another stocking preset, or both, when its body archive
+// was opened again (a load).
+void presets_frame() {
+    if (++frame % 15)
+        return;
+    for (int c = 0; c < kCharacters; c++)
+        for (int i = 0; i < kCharacterInfo[c].costumeCount; i++) {
+            uint8_t id = kCharacterInfo[c].costumes[i].id;
+            bool looks = ini_get("Preset", look_key(c, id)) == kPresetShuffle, stockings = stockings_shuffled(c, id);
+            if (!looks && !stockings)
+                continue;
+            PresetUI &ui = editors[c << 8 | id];
+            unsigned opens = archive_opens(costume_archives(c, id)[0].file);
+            bool due = preset_shuffle_due(ui.opensSeen, ui.opens, opens, figure_reloaded());
+            ui.opens = opens, ui.opensSeen = true;
+            if (!due)
+                continue;
+            std::string stocking = stockings ? draw_stocking(c, id, ui) : "";
+            if ((looks && draw_look(c, id, ui, stocking)) || stocking.empty())
+                continue;
+            ini_put(kStockingSection, key_of(c, id), &stocking);
+            save_settings();
+            stockings_panel_reload();
+            parts_changed();
+        }
+}

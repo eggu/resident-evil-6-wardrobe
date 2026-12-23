@@ -1,0 +1,7 @@
+build/
+dist/
+local/
+__pycache__/
+*.pyc
+# Agent worktrees and session files
+.claude/

@@ -1,0 +1,322 @@
+// The Wardrobe tab's Parts and Tint sections (RE5 Wardrobe's parts_draw and tints_draw): a row per part with its
+// switch, color and opacity, a right click on its name to reset it; a group row folds its members away and gives them
+// what was changed on it; the skin group only while the costume is the game's own (a mod's skin is its own). Tint: one
+// texture of the costume at a time, a color filter, a brightness and an opacity. Every change is saved when the mouse
+// is let go, and the worker composes again.
+#include <cfloat>
+#include <cmath>
+#include <cstring>
+#include "imgui.h"
+#include "tints.h"
+#include "ui_flow.h"
+#include "ui_text.h"
+#include "wardrobe.h"
+
+struct UiPart {
+    PartState state;
+    bool group = false, dirty = false;
+};
+static std::map<int, std::vector<UiPart>> shown; // render thread: costume -> parts as the panel edits them
+static void saved_changed() {
+    save_settings();
+    parts_changed();
+}
+static std::string section_of(int character, uint8_t costume) {
+    const CostumeInfo *info = find_costume(character, costume);
+    return parts_section(kCharacterInfo[character].key, info ? info->suffix : "") + look_tag(character, costume);
+}
+// The panel's copy of a costume's states, read from the INI (again after a preset is applied: parts_panel_reload).
+static std::vector<UiPart> &ui_parts(int character, uint8_t costume, const std::vector<PartDef> &defs) {
+    static std::map<int, const std::vector<PartDef> *> listOf; // the list the rows were made for (an outfit's changes)
+    auto it = shown.find(character << 8 | costume);
+    if (it != shown.end() && it->second.size() == defs.size() && listOf[character << 8 | costume] == &defs)
+        return it->second;
+    listOf[character << 8 | costume] = &defs;
+    std::vector<UiPart> list;
+    std::vector<PartState> states = part_states(character, costume);
+    for (size_t i = 0; i < defs.size(); i++)
+        list.push_back(UiPart{i < states.size() ? states[i] : PartState(), defs[i].textures.empty(), false});
+    return shown[character << 8 | costume] = list;
+}
+void parts_panel_reload() { shown.clear(); }
+
+static void save_part(const std::string &section, const PartDef &d, UiPart &p) {
+    p.dirty = false;
+    std::string value = part_state_format(p.state.on, p.state.rgb, p.state.opacity, p.state.hidden);
+    ini_put(section, d.name, &value);
+}
+enum { kChangedOn = 1, kChangedColor = 2, kChangedOpacity = 4 };
+// A part's switch, color and opacity; puts what was changed on the part and says which.
+static int part_controls(UiPart &p) {
+    bool isOn = p.state.on;
+    float rgb[3] = {p.state.rgb[0], p.state.rgb[1], p.state.rgb[2]}, percent = p.state.opacity * 100;
+    float slider = ImGui::CalcTextSize("100%").x + ImGui::GetStyle().FramePadding.x * 4;
+    int changed = ImGui::Checkbox("##on", &isOn) ? kChangedOn : 0;
+    flow(60 + slider + ImGui::GetStyle().ItemSpacing.x); // the color and the slider beside it wrap together
+    ImGui::SetNextItemWidth(-(slider + ImGui::GetStyle().ItemSpacing.x));
+    changed |= ImGui::ColorEdit3("##color", rgb) ? kChangedColor : 0;
+    flow(slider - 1);
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    changed |= ImGui::SliderFloat("##opacity", &percent, 0, 100, "%.0f%%", ImGuiSliderFlags_AlwaysClamp) ? kChangedOpacity : 0;
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", T("Opacity: 0% keeps the original colors, 100% shows the full recolor.", "불투명도: 0%는 원래 색, 100%는 바꾼 색을 그대로 보여 줍니다."));
+    if (changed) {
+        p.state.on = isOn, p.dirty = true;
+        memcpy(p.state.rgb, rgb, sizeof rgb);
+        p.state.opacity = (int)(percent + 0.5f) / 100.0f; // whole percents, as the INI keeps them
+    }
+    return changed;
+}
+// Back to the texture as loaded: off, the default color, full opacity, and no saved row of its own.
+static void reset_part(const std::string &section, const PartDef &d, UiPart &p) {
+    p.state = PartState(), p.dirty = false;
+    memcpy(p.state.rgb, d.color, sizeof p.state.rgb);
+    std::string off = part_reset_row(d, ini_rows(section)); // under a group with a row: an "off" row, else its row comes back
+    ini_put(section, d.name, off.empty() ? nullptr : &off);
+}
+static bool reset_menu() {
+    bool reset = false;
+    if (ImGui::BeginPopupContextItem("reset")) {
+        reset = ImGui::MenuItem(T("Reset", "초기화"));
+        ImGui::EndPopup();
+    }
+    return reset;
+}
+static bool part_row(const std::string &section, const PartDef &d, UiPart &p) {
+    bool saved = false;
+    ImGui::PushID(d.name.c_str());
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::AlignTextToFramePadding();
+    ImGui::Selectable(tr(d.name.c_str()), false); // a label that takes a right click
+    if (reset_menu())
+        reset_part(section, d, p), saved = true;
+    ImGui::TableNextColumn();
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    part_controls(p);
+    if (d.hideable) { // parts.ini Hide=1 (a top, a scarf, a weapon...): its meshes not drawn (what is under it shows)
+        if (ImGui::Checkbox(T("Hide", "숨기기"), &p.state.hidden))
+            p.dirty = true;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", T("Takes this part off the model.", "이 부위를 모델에서 뺍니다."));
+    }
+    if (p.dirty && !ImGui::IsAnyMouseDown()) // a drag ended, a picker closed: save once
+        save_part(section, d, p), saved = true;
+    ImGui::PopID();
+    return saved;
+}
+// A group: its switch, color or opacity goes to every member, only the value that was changed.
+static bool group_rows(const std::string &section, const std::vector<PartDef> &defs, std::vector<UiPart> &parts, size_t g) {
+    bool saved = false;
+    ImGui::PushID(defs[g].name.c_str());
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::AlignTextToFramePadding();
+    bool open = ImGui::TreeNode((std::string(tr(defs[g].name.c_str())) + "###" + defs[g].name).c_str());
+    if (reset_menu()) {
+        reset_part(section, defs[g], parts[g]), saved = true;
+        for (size_t m = 0; m < defs.size(); m++)
+            if (defs[m].group == defs[g].name)
+                reset_part(section, defs[m], parts[m]);
+    }
+    ImGui::TableNextColumn();
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    int changed = part_controls(parts[g]);
+    for (size_t m = 0; m < defs.size(); m++)
+        if (defs[m].group == defs[g].name && changed) {
+            PartState &s = parts[m].state, &from = parts[g].state;
+            if (changed & kChangedOn)
+                s.on = from.on;
+            if (changed & kChangedColor)
+                memcpy(s.rgb, from.rgb, sizeof s.rgb);
+            if (changed & kChangedOpacity)
+                s.opacity = from.opacity;
+            parts[m].dirty = true;
+        }
+    if (parts[g].dirty && !ImGui::IsAnyMouseDown())
+        save_part(section, defs[g], parts[g]), saved = true;
+    if (open) {
+        for (size_t m = 0; m < defs.size(); m++)
+            if (defs[m].group == defs[g].name)
+                saved = part_row(section, defs[m], parts[m]) || saved;
+        ImGui::TreePop();
+    }
+    for (size_t m = 0; m < defs.size(); m++) // members of a folded group still save what the group gave them
+        if (defs[m].group == defs[g].name && parts[m].dirty && !ImGui::IsAnyMouseDown())
+            save_part(section, defs[m], parts[m]), saved = true;
+    ImGui::PopID();
+    return saved;
+}
+static bool skin_def(const PartDef &d) { return d.group == kSkinGroup || d.name == kSkinGroup; }
+
+void parts_draw(int character, uint8_t costume, bool original) {
+    const std::vector<PartDef> *defs = part_defs(character, costume);
+    if (!defs)
+        return;
+    std::vector<UiPart> &parts = ui_parts(character, costume, *defs);
+    std::string section = section_of(character, costume);
+    ImGui::PushID("parts");
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    int on = 0;
+    for (size_t i = 0; i < defs->size(); i++)
+        on += parts[i].state.on && !parts[i].group && (original || !skin_def((*defs)[i]));
+    char label[64];
+    snprintf(label, sizeof label, T("Parts (%d)###parts", "파츠 (%d)###parts"), on);
+    bool open = ImGui::TreeNode(label);
+    ImGui::TableNextColumn();
+    bool saved = false;
+    if (open) {
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextDisabled("%s", T("Recolored on the texture; right-click a name to reset it.", "텍스처 위에 다시 칠합니다. 이름을 오른쪽 클릭하면 초기화합니다."));
+        ImGui::PopTextWrapPos();
+        flow(button_width(T("Reset all###all", "모두 초기화###all")));
+        if (ImGui::SmallButton(T("Reset all###all", "모두 초기화###all"))) {
+            for (size_t i = 0; i < defs->size(); i++)
+                parts[i].state = PartState(), memcpy(parts[i].state.rgb, (*defs)[i].color, sizeof parts[i].state.rgb), parts[i].dirty = false;
+            ini_replace(section, {});
+            saved = true;
+        }
+        for (size_t i = 0; i < defs->size(); i++) {
+            const PartDef &d = (*defs)[i];
+            if (skin_def(d) && !original)
+                continue;
+            bool grouped = false; // a member is drawn under its group
+            for (const UiPart &g : parts)
+                grouped = grouped || (g.group && (*defs)[&g - parts.data()].name == d.group);
+            if (parts[i].group)
+                saved = group_rows(section, *defs, parts, i) || saved;
+            else if (!grouped)
+                saved = part_row(section, d, parts[i]) || saved;
+        }
+        ImGui::TreePop();
+    }
+    if (saved)
+        saved_changed();
+    ImGui::PopID();
+}
+
+// ---- Tint ----
+struct UiTint {
+    int chosen = 0;
+    bool dirty = false;
+    float color[3] = {1, 1, 1}, brightness = 1, opacity = 1;
+    bool paint = false; // Repaint: the map in the color (white included), not a filter over it
+};
+static std::map<int, UiTint> tintUi; // render thread
+static void field(const char *label) {
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(tr(label));
+    ImGui::TableNextColumn();
+    ImGui::SetNextItemWidth(-FLT_MIN);
+}
+// The names of the parts that use a texture ("Pants, Holster"), for the list.
+static std::string parts_of(int character, uint8_t costume, const std::string &texture) {
+    std::string out;
+    if (const std::vector<PartDef> *defs = part_defs(character, costume))
+        for (const PartDef &d : *defs)
+            for (const PartTexture &t : d.textures)
+                if (lower(t.path) == lower(texture) && out.find(d.name) == std::string::npos)
+                    out += (out.empty() ? "" : ", ") + std::string(tr(d.name.c_str()));
+    if (!out.empty())
+        out[0] = (char)toupper((unsigned char)out[0]);
+    return out;
+}
+void tints_draw(int character, uint8_t costume) {
+    const CostumeInfo *info = find_costume(character, costume);
+    if (!info)
+        return;
+    std::string section = tint_section(kCharacterInfo[character].key, info->suffix) + look_tag(character, costume);
+    IniRows rows = ini_rows(section);
+    ImGui::PushID("tints");
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    char label[64];
+    snprintf(label, sizeof label, T("Tint (%d)###tint", "틴트 (%d)###tint"), (int)rows.size());
+    bool open = ImGui::TreeNode(label);
+    ImGui::TableNextColumn();
+    std::vector<std::string> textures = open ? costume_textures(character, costume) : std::vector<std::string>();
+    for (const auto &r : rows) // a map tinted before stays listed, so it can be reset
+        if (open && std::find(textures.begin(), textures.end(), r.first) == textures.end())
+            textures.push_back(r.first);
+    if (open)
+        ImGui::PushTextWrapPos(0);
+    if (open)
+        ImGui::TextDisabled("%s", textures.empty() ? T("No archive of this costume could be read.", "이 의상의 파일을 읽지 못했습니다.")
+                                                   : T("Tint: a color filter + brightness (white at 1x or 0% opacity keeps the original colors). Repaint: the map in the color, white included.",
+                                                       "틴트: 색 필터와 밝기 (흰색 1x나 불투명도 0%면 원래 색). 다시 칠하기: 흰색까지 그 색으로 칠합니다."));
+    if (open)
+        ImGui::PopTextWrapPos();
+    if (open && !textures.empty()) {
+        UiTint &ui = tintUi[character << 8 | costume];
+        ui.chosen = ui.chosen < (int)textures.size() ? ui.chosen : 0;
+        auto tinted = [&](const std::string &t) {
+            for (const auto &r : rows)
+                if (r.first == t)
+                    return &r.second;
+            return (const std::string *)nullptr;
+        };
+        field("texture");
+        std::string current = tint_label(textures[ui.chosen], parts_of(character, costume, textures[ui.chosen])) + (tinted(textures[ui.chosen]) ? " *" : "");
+        if (ImGui::BeginCombo("##texture", current.c_str())) {
+            for (int pass = 0; pass < 2; pass++) // the textures tinted (*) first, then the rest
+                for (int i = 0; i < (int)textures.size(); i++) {
+                    bool is = tinted(textures[i]) != nullptr;
+                    if (is != (pass == 0))
+                        continue;
+                    ImGui::PushID(i);
+                    if (ImGui::Selectable((tint_label(textures[i], parts_of(character, costume, textures[i])) + (is ? " *" : "")).c_str(), i == ui.chosen))
+                        ui.chosen = i, ui.dirty = false, parts_blink(character, costume, textures[i]); // show where it is
+                    ImGui::PopID();
+                }
+            ImGui::EndCombo();
+        }
+        const std::string &texture = textures[ui.chosen];
+        const std::string *saved = tinted(texture);
+        float rgb[3];
+        if (!ui.dirty) { // what the INI has, else white at 1x
+            ui.color[0] = ui.color[1] = ui.color[2] = 1, ui.brightness = 1, ui.opacity = 1, ui.paint = false;
+            if (saved)
+                tint_controls_parse(*saved, ui.color, ui.brightness, rgb, &ui.opacity, &ui.paint);
+        }
+        field("mode");
+        bool changed = ImGui::RadioButton(T("tint", "틴트"), !ui.paint) && ui.paint;
+        ImGui::SameLine();
+        if (ImGui::RadioButton(T("repaint", "다시 칠하기"), ui.paint) && !ui.paint)
+            changed = true;
+        if (changed)
+            ui.paint = !ui.paint;
+        field("color filter");
+        ImGui::SetNextItemWidth(-(button_width(T("Reset", "초기화")) + ImGui::GetStyle().ItemSpacing.x));
+        changed = ImGui::ColorEdit3("##color", ui.color, ImGuiColorEditFlags_DisplayHex) || changed;
+        flow(button_width(T("Reset", "초기화")));
+        ImGui::BeginDisabled(!saved);
+        bool reset = ImGui::Button(T("Reset###tintreset", "초기화###tintreset"));
+        ImGui::EndDisabled();
+        if (!ui.paint) {
+            field("brightness");
+            changed = ImGui::SliderFloat("##brightness", &ui.brightness, 0, kTintMax, "%.2fx", ImGuiSliderFlags_AlwaysClamp) || changed;
+        }
+        field("opacity");
+        float percent = ui.opacity * 100;
+        if (ImGui::SliderFloat("##opacity", &percent, 0, 100, "%.0f%%", ImGuiSliderFlags_AlwaysClamp))
+            changed = true, ui.opacity = (int)(percent + 0.5f) / 100.0f;
+        if (changed) {
+            ui.brightness = std::isfinite(ui.brightness) ? tint_clamp(ui.brightness) : 1;
+            ui.dirty = true;
+        }
+        if (reset) {
+            ini_put(section, texture, nullptr), ui.dirty = false;
+            saved_changed();
+        } else if (ui.dirty && !ImGui::IsAnyMouseDown()) {
+            std::string value = tint_controls_format(ui.color, ui.brightness, ui.opacity, ui.paint);
+            ini_put(section, texture, &value), ui.dirty = false;
+            saved_changed();
+        }
+    }
+    if (open)
+        ImGui::TreePop();
+    ImGui::PopID();
+}

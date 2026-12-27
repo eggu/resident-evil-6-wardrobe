@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "outfit.h"
 #include "part_data.h"
 #include "stockings.h"
 #include "tints.h"
@@ -73,6 +74,25 @@ inline std::vector<std::string> preset_encode(const PresetSnapshot &s) {
     if (!s.stocking.empty())
         lines.push_back("Stocking=" + s.stocking);
     return lines;
+}
+// A look saved on one costume (from) as another of the same character (to) wears it: "own" clothes are those of `from`,
+// so they become an outfit there, and an outfit of `to` becomes its own. A mod with a body for `to` too is worn as its own
+// version. The other way round it is the same rule (Save on a shared preset). `hasBody(mod, costume)`: installed, with that body.
+template <typename HasBody> inline PresetSnapshot preset_worn_on(PresetSnapshot s, int character, uint8_t from, uint8_t to, HasBody hasBody) {
+    if (from == to || (!s.mod && !s.outfit)) // without clothes of its own (an older preset): over what is worn
+        return s;
+    std::string mod = s.mod.value_or(kPresetModOriginal), outfit = s.outfit.value_or(kPresetOwnOutfit);
+    if (outfit == kPresetOwnOutfit && mod == kModShuffle) // each costume shuffles its own mods
+        return s;
+    if (outfit == kPresetOwnOutfit)
+        outfit = outfit_format(character, from) + (mod == kPresetModOriginal ? "" : "@" + mod);
+    s.mod = kPresetModOriginal, s.outfit = outfit;
+    int donor;
+    uint8_t costume;
+    const std::string worn = outfit_mod_of(outfit);
+    if (outfit_parse(outfit, donor, costume) && donor == character && (worn.empty() ? costume == to : hasBody(worn, to)))
+        s.mod = worn.empty() ? kPresetModOriginal : worn, s.outfit = kPresetOwnOutfit;
+    return s;
 }
 // A name for a section of the presets file and an entry of the combo.
 inline bool preset_name_valid(const std::string &name) {

@@ -12,7 +12,9 @@
 // carries EX1's hands for its EX2 body). Kind 11 rows stay as they are: they bring the
 // shipped costume's archives with the event face the figure names (data\event\face\pl0100\cs_pl0100). Pure: tests/test_figures.cpp.
 #pragma once
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
@@ -99,6 +101,35 @@ inline bool rewrite(std::vector<uint8_t> &sdl, const std::vector<Ref> &refs, con
         memcpy(sdl.data() + r.at, it->second.data(), r.path.size());
     }
     return true;
+}
+
+// ---- The viewer's idle spin (figures.cpp viewer_switch) ----
+static const float kGameDelay = 10, kDelayMax = 60, kSpeedMin = 0.25f, kSpeedMax = 4; // seconds; times the game's 0.3 degrees a frame
+// A number of the INI kept in its range; `usual` for none or one that is no number.
+inline float setting(const std::string &text, float low, float high, float usual) {
+    char *end = nullptr;
+    const float v = strtof(text.c_str(), &end);
+    return end == text.c_str() || !std::isfinite(v) ? usual : v < low ? low : v > high ? high : v;
+}
+struct Spin {
+    float turn = 0, step = 0, timer = 0; // as the last frame left them; step: how far the game itself turned the figure
+};
+// One frame of the viewer: its angle (degrees) and idle timer (seconds left), made as chosen. The game sets the timer
+// to exactly 10 when a figure opens or the player turns it, and adds the same step a frame once it has run out.
+inline void spin_frame(Spin &s, float &turn, float &timer, bool on, float speed, float delay) {
+    if (!on)
+        timer = kGameDelay;
+    const bool counted = s.timer > kGameDelay && s.timer < kGameDelay + 0.5f; // a longer delay passing 10 by itself
+    const bool turned = timer == kGameDelay && !counted;
+    if (on && (turned || timer > delay))
+        timer = delay;
+    float step = turn - s.turn;
+    step += step < -180 ? 360 : 0; // the game keeps the angle below 360
+    if (turned || timer > 0 || step <= 0 || step > 45)
+        step = 0;
+    if (step > 0 && std::fabs(step - s.step) < 0.001f) // the same as before: the spin, not a turn by hand running out
+        turn += step * (speed - 1);
+    s = Spin{turn, step, timer};
 }
 
 } // namespace figures

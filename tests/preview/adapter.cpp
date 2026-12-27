@@ -36,6 +36,7 @@ static std::string read_text(const std::string &path) {
 void log_line(const char *) {}
 bool readable(const void *p, size_t) { return p != nullptr; }
 const char *panel_key_name() { return "F8"; }
+const char *figure_key_name(int step) { return step < 0 ? "-" : "="; }
 static bool tone = true;
 static int toneBrightness = 35;
 bool tone_enabled() { return tone; }
@@ -136,7 +137,8 @@ const std::vector<PartDef> *part_defs(int c, uint8_t costume) {
 }
 std::vector<PartState> part_states(int c, uint8_t costume) {
     const std::vector<PartDef> *d = part_defs(c, costume);
-    return d ? part_states_from(*d, {}) : std::vector<PartState>();
+    const CostumeInfo *info = find_costume(c, costume);
+    return d && info ? part_states_from(*d, ini_rows(parts_section(kCharacterInfo[c].key, info->suffix)), outfit_hair(c, costume)) : std::vector<PartState>();
 }
 std::vector<std::string> costume_textures(int c, uint8_t costume) {
     std::vector<std::string> out;
@@ -153,9 +155,13 @@ static int cacheMb = 2048;
 void set_cache_limit_mb(int mb) { cacheMb = mb; }
 int cache_limit_mb() { return cacheMb; }
 int cache_used_mb() { return 912; }
+int cache_chosen_mb() { return 640; }
 std::string parts_status() { return "3 archives recoloured"; }
-bool parts_progress(const char *&, float &) { return false; }
+bool parts_progress(const char *&step, float &done) { return step = "Saving for later loads", done = 0.42f, getenv("PREVIEW_PROGRESS") != nullptr; }
+bool stockings_left_out() { return getenv("PREVIEW_NO_STOCKINGS") != nullptr; }
 const StockingData *stocking_data(int c, uint8_t costume) {
+    if (stockings_left_out())
+        return nullptr;
     owner(c, costume);
     int id = c << 8 | costume;
     if (!legs.count(id) && !stocking_data_parse(read_text(folder_of(c, costume) + "stockings.ini"), legs[id]))
@@ -225,12 +231,20 @@ void set_outfit_choice(int c, uint8_t costume, int donor, uint8_t donorCostume, 
         ini["Outfit"][key] = outfit_format(donor, donorCostume) + (mod.empty() ? "" : "@" + mod);
 }
 std::string outfit_status() { return "1 chosen, 1 ready"; }
+std::string outfit_hair(int c, uint8_t) { return c == 1 || c == 5 ? "on 27,28,34" : ""; } // Helena's (the one the pictures show) and Sherry's outfits bring one
+figure::Figure figure_default(int c, uint8_t costume, std::string *key) {
+    const CostumeInfo *info = find_costume(c, costume);
+    if (key)
+        *key = std::string(kCharacterInfo[c].key) + "." + (info ? info->suffix : "");
+    return {};
+}
 figure::Figure figure_choice(int c, uint8_t costume) {
     figure::Figure f;
     const CostumeInfo *info = find_costume(c, costume);
     figure::parse(ini_get("Figure", std::string(kCharacterInfo[c].key) + "." + (info ? info->suffix : "")), f);
     return f;
 }
+void put_figure_choice(int c, uint8_t costume, const figure::Figure &f) { set_figure_choice(c, costume, f); }
 void set_figure_choice(int c, uint8_t costume, const figure::Figure &f) {
     const CostumeInfo *info = find_costume(c, costume);
     ini["Figure"][std::string(kCharacterInfo[c].key) + "." + (info ? info->suffix : "")] = figure::format(f);
@@ -248,11 +262,17 @@ int figure_choice(int figure, int) { return figure == 1 ? 0x10 : -1; }
 void set_figure_choice(int, int, int) {}
 bool figure_can_wear(int, int, int, std::string &) { return true; }
 std::string figure_status() { return "1 chosen, 1 ready"; }
-void figure_viewer_reload() {}
+void figure_viewer_reload(int, uint8_t) {}
+std::vector<std::pair<int, uint8_t>> figure_open_worn() { return {}; }
+std::map<int, std::string> mod_selection() { return {}; }
 int figure_open() { return 1; }
 static bool autoRotate = true;
 bool figure_auto_rotate() { return autoRotate; }
 void set_figure_auto_rotate(bool on) { autoRotate = on; }
+static float rotateSpeed = 1, rotateDelay = 10;
+float figure_rotate_speed() { return rotateSpeed; }
+float figure_rotate_delay() { return rotateDelay; }
+void set_figure_rotate(float speed, float delay) { rotateSpeed = speed, rotateDelay = delay; }
 
 // the whole tab in one shot: the panel opens at 520x440 and scrolls in game. Korean: the language is "auto" and the
 // host's Windows language Korean, so the panel follows the font the host has for that shot (in game Hangul is merged
@@ -266,5 +286,5 @@ void preview_draw(bool korean) {
     draw_panel();
     if (hangul)
         ImGui::PopFont();
-    ImGui::SetWindowSize("RE6 Wardrobe (F8)###wardrobe", ImVec2(560, 1500));
+    ImGui::SetWindowSize("RE6 Wardrobe (F8)###wardrobe", ImVec2(560, getenv("PREVIEW_HEIGHT") ? (float)atoi(getenv("PREVIEW_HEIGHT")) : 1500));
 }

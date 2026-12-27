@@ -11,9 +11,60 @@ static void put_ref(std::vector<uint8_t> &sdl, uint32_t type, const std::string 
     sdl.insert(sdl.end(), path.begin(), path.end());
     sdl.push_back(0);
 }
+// The viewer as the game runs it (0x9f7150..0x9f8571): the timer counts down, a turn by hand fills it, else it spins.
+struct Viewer {
+    float turn = 0, timer = 10, swing = 0;
+    Spin spin;
+    void frame(bool hand, bool on, float speed, float delay, float dt = 1 / 60.f) {
+        timer -= timer > 0 ? dt : 0;
+        swing = hand ? 3 : swing * 0.9f;
+        swing = swing * swing < 0.0625f ? 0 : swing;
+        turn += swing;
+        turn -= turn > 360 ? 360 : 0;
+        if (hand)
+            timer = 10;
+        else if (timer <= 0)
+            turn += 0.3f;
+        spin_frame(spin, turn, timer, on, speed, delay);
+    }
+    // Seconds until it turns by itself, then degrees a second over 30 seconds.
+    std::pair<float, float> run(float speed, float delay, float dt = 1 / 60.f) {
+        for (int i = 0; i < 30; i++)
+            frame(true, true, speed, delay, dt);
+        for (int i = 0; i < 40 && swing > 0; i++)
+            frame(false, true, speed, delay, dt);
+        int wait = 0;
+        for (float was = turn; turn == was && wait < 100000; wait++)
+            frame(false, true, speed, delay, dt);
+        float gone = 0;
+        for (int i = 0; i < 1800; i++) {
+            const float was = turn;
+            frame(false, true, speed, delay, dt);
+            gone += turn < was - 180 ? turn + 360 - was : turn - was;
+        }
+        return {wait * dt, gone / 30};
+    }
+};
+static void test_spin() {
+    for (float speed : {0.25f, 1.f, 2.5f, 4.f})
+        for (float delay : {0.f, 3.f, 10.f, 25.f, 60.f}) {
+            const auto got = Viewer().run(speed, delay);
+            assert(std::fabs(got.second - 18 * speed) < 0.1f * speed);
+            assert(got.first <= delay + 0.1f && got.first > delay - 0.6f); // less the time the turn by hand ran out in
+        }
+    assert(Viewer().run(1, 20, 1 / 64.f).first < 20.1f); // comes to exactly 10 on the way: not taken for a turn by hand
+    Viewer same, off, late;
+    for (int i = 0; i < 3000; i++) { // off: never
+        same.frame(false, true, 1, 10), off.frame(false, false, 4, 0);
+        late.frame(false, true, 1, i < 60 ? 60 : 2); // a shorter delay counts at once
+    }
+    assert(same.turn > 0 && off.turn == 0 && late.turn != same.turn);
+    assert(setting("", 0, 60, 10) == 10 && setting("x", 0, 60, 10) == 10 && setting("nan", 0, 60, 10) == 10 && setting("99", 0, 60, 10) == 60 && setting("-1", 0, 60, 10) == 0 && setting("2.5", 0.25f, 4, 1) == 2.5f);
+}
 static std::string key(uint32_t type, const std::string &path) { return std::to_string(type) + "|" + lower(path); }
 
 int main() {
+    test_spin();
     const uint16_t table[] = {0, 1, 0, 0, 12, 1, 2, 0, 12, 11, 2, 0, kTableEnd, 0, 0, 0};
     std::vector<Row> rows = rows_of(table, 8);
     assert(rows.size() == 3 && rows[1].figure == 12 && rows[1].a == 2 && rows[2].kind == 11);

@@ -4,6 +4,7 @@
 // files (Fluffy Mod Manager). Pure rules; tests/test_shader_pack.cpp runs them on the host.
 #pragma once
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -127,4 +128,24 @@ inline std::vector<std::string> stages_without_full_shaders(InWardrobe inWardrob
         if (!inWardrobe(s.name) && gameSize(s.name) == (long long)s.original)
             out.push_back(s.name);
     return out;
+}
+
+// Stages whose own costumes have no cloth of a kind costume mods often have, so their package has no shader for it: cloth that swings below where a
+// mask map holds it (the first seven: it was lit, but kept still), or cloth with a weave and a ball (the last seven: it lost them). Another small
+// stage's package has both, and is joined to theirs (shader_merge.h, mods.cpp).
+static const char *const kThinStages[] = {"S0001.arc", "S0003.arc", "S0008.arc", "S0400.arc", "S0401.arc", "S0973.arc", "S1111.arc", "S0209.arc", "S0306.arc", "S0600.arc"};
+static const char kDonorStage[] = "S0006.arc";
+// The thin stage whose package the game opens as `file` (lower case), with the game's own file and donor still as shipped; else null.
+template <typename GameSize>
+inline const char *thin_stage(const std::string &file, GameSize gameSize) {
+    auto original = [&](const char *name) {
+        for (const StagePackage &s : kStagePackages)
+            if (!strcmp(s.name, name))
+                return gameSize(name) == (long long)s.original;
+        return false;
+    };
+    for (const char *name : kThinStages)
+        if (file.size() == strlen(name) && file[0] == 's' && !file.compare(1, std::string::npos, name + 1))
+            return original(name) && original(kDonorStage) ? name : nullptr;
+    return nullptr;
 }

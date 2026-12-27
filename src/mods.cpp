@@ -4,11 +4,13 @@
 // recolored copy of the archive (parts.cpp) is served before either.
 #include "wardrobe.h"
 #include "shader_pack.h"
+#include "shader_merge.h"
 #include "archive_files.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <deque>
+#include <mutex>
 #include "MinHook.h"
 
 static CRITICAL_SECTION modLock; // variants, redirects, loads
@@ -63,6 +65,13 @@ static void scan_folder(const std::wstring &folder, const std::wstring &relative
             v.stockings = lower(modinfo_value(read_small(folder + L"\\" + name), "stockings")) == "yes";
             v.look = modinfo_value(read_small(folder + L"\\" + name), "stocking");
             v.body = lower(modinfo_value(read_small(folder + L"\\" + name), "body"));
+            v.tuckHair = lower(modinfo_value(read_small(folder + L"\\" + name), "tuckhair")) == "yes";
+            v.figure = modinfo_value(read_small(folder + L"\\" + name), "figure");
+            v.hair = modinfo_value(read_small(folder + L"\\" + name), "hair");
+            bool on;
+            float rgb[3];
+            if (!v.hair.empty() && !part_state_parse(("on " + v.hair).c_str(), on, rgb))
+                log_line(("Hair= is not a color like 27,28,34 in " + utf8(folder + L"\\" + name)).c_str()), v.hair.clear();
         }
     } while (FindNextFileW(h, &f));
     FindClose(h);
@@ -283,6 +292,11 @@ static std::atomic<int> shadersMissing{kStagePackageCount};
 bool story_shaders_ready() { return shadersMissing == 0 || shaders_approx(); } // approx: shader_synth.cpp and fallback_tone.cpp stand in
 int story_shaders_missing() { return shadersMissing; }
 static std::wstring shaders_folder() { return game_folder() + L"Wardrobe\\_shaders"; }
+static std::wstring game_package(const char *name) { return game_folder() + L"nativePC\\sa\\DX9\\" + wide(name); }
+static long long game_package_size(const char *name) { // -1: missing
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    return GetFileAttributesExW(game_package(name).c_str(), GetFileExInfoStandard, &a) ? (long long)a.nFileSizeLow : -1;
+}
 static void scan_shaders() {
     std::map<std::string, std::wstring> found;
     WIN32_FIND_DATAW f;
@@ -295,11 +309,7 @@ static void scan_shaders() {
     }
     std::vector<std::string> missing = stages_without_full_shaders(
         [&](const char *name) { return found.count(lower(name)) > 0; },
-        [](const char *name) -> long long {
-            WIN32_FILE_ATTRIBUTE_DATA a;
-            std::wstring path = game_folder() + L"nativePC\\sa\\DX9\\" + std::wstring(name, name + strlen(name));
-            return GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a) ? (long long)a.nFileSizeLow : -1;
-        });
+        game_package_size);
     EnterCriticalSection(&modLock);
     shaderPackages.swap(found);
     size_t n = shaderPackages.size();
@@ -311,6 +321,52 @@ static void scan_shaders() {
     log_line(line);
 }
 
+static bool read_package(File &f, std::vector<ArcEntry> &entries, spk::Bytes &out) {
+    uint64_t size;
+    std::vector<uint8_t> packed;
+    return f.ok() && read_table(f, entries, size) && entries.size() == 1 && f.read(entries[0].offset, entries[0].packed, packed) &&
+           zlib_inflate(packed.data(), packed.size(), entries[0].size, out);
+}
+// The package of a thin stage (shader_pack.h) with the donor's shaders after its own, from the game's own two files into Wardrobe\_cache when the
+// game first opens it (some 50 ms). Empty: the game's own is opened, as for any other stage. Never a file that does not read: the game stops at one.
+static std::wstring filled_package(const std::string &file) {
+    const char *stage = thin_stage(file, game_package_size);
+    if (!stage)
+        return {};
+    static std::mutex making;
+    std::lock_guard<std::mutex> guard(making);
+    const std::wstring own = game_package(stage), donor = game_package(kDonorStage);
+    uint32_t h = 2166136261u;
+    for (unsigned char c : "s1|" + file_identity(own) + "|" + file_identity(donor))
+        h = (h ^ c) * 16777619u;
+    char hex[16];
+    snprintf(hex, sizeof hex, "%08x", h);
+    const std::wstring target = cache_folder() + L"\\" + wide(file.substr(0, file.size() - 4) + ".more." + hex + ".arc"), tmp = target + L".tmp";
+    std::vector<ArcEntry> entries, other;
+    const bool made = [&] {
+        uint64_t size;
+        File f(open_unhooked(target, false));
+        return f.ok() && read_table(f, entries, size);
+    }();
+    if (made)
+        return touch(target), target;
+    spk::Bytes a, b;
+    File in(open_unhooked(own, false)), from(open_unhooked(donor, false));
+    if (!read_package(from, other, b) || !read_package(in, entries, a) || (a = spk::merged(a, b)).empty())
+        return log_line(("Shader package " + file + ": the game's own (it could not be joined with another)").c_str()), std::wstring();
+    bool okay;
+    {
+        File out(open_unhooked(tmp, true));
+        okay = out.ok() && arc_rebuild(
+                               entries, {{0, ArcReplacement{zlib_stored(a.data(), a.size()), a.size()}}},
+                               [&](size_t at, size_t n, std::vector<uint8_t> &o) { return in.read(at, n, o); }, [&](const uint8_t *p, size_t n) { return out.write(p, n); }) &&
+               FlushFileBuffers(out.h); // on the disk before it has its name: a power cut leaves no file of zeros that would be served from then on
+    }
+    if (okay && MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING))
+        return target;
+    DeleteFileW(tmp.c_str());
+    return log_line(("Shader package " + file + ": the game's own (the cache file could not be written)").c_str()), std::wstring();
+}
 static std::wstring shader_package_for(const std::string &path) {
     std::string low = lower(path);
     size_t at = low.find("\\sa\\dx9\\");
@@ -322,7 +378,14 @@ static std::wstring shader_package_for(const std::string &path) {
     std::wstring target = hit == shaderPackages.end() ? std::wstring() : hit->second;
     LeaveCriticalSection(&modLock);
     if (!target.empty())
-        log_line(("Shader package " + file + " <- Wardrobe\\_shaders").c_str());
+        return log_line(("Shader package " + file + " <- Wardrobe\\_shaders").c_str()), target;
+    try {
+        target = filled_package(file);
+    } catch (const std::exception &) { // no memory: the game's own
+        target.clear();
+    }
+    if (!target.empty())
+        log_line(("Shader package " + file + " <- Wardrobe\\_cache (with the shaders of " + kDonorStage + ")").c_str());
     else if (developer_mode())
         log_line(("Shader package " + file + " (game)").c_str());
     return target;
@@ -353,6 +416,21 @@ static bool texture_set(const std::string &file) { return file.compare(0, 6, "up
 // ponytail: a mod keeping its uPlTex sets in another folder than its bodies loses them; compare variant names if one does.
 static std::wstring lastCostumeFolder[kCharacters];
 static std::wstring folder_of(const std::wstring &path) { return path.substr(0, path.find_last_of(L"\\/") + 1); }
+// A texture set that only the chapter's own costume uses, while another is worn (unworn_in_campaign): a cutscene's face takes its hair from it.
+static bool set_unworn(int character, const std::string &file) {
+    if (character < 0 || character >= kCharacters || !texture_set(file))
+        return false;
+    bool unworn = false;
+    for (int i = 0; i < kCharacterInfo[character].costumeCount; i++) {
+        const uint8_t id = kCharacterInfo[character].costumes[i].id;
+        for (const CostumeArchive &a : costume_archives(character, id))
+            if (a.file == file && id == story_choice(character))
+                return false;
+            else if (a.file == file)
+                unworn = unworn || unworn_in_campaign(character, id);
+    }
+    return unworn;
+}
 static std::wstring redirect_for(const std::string &path) {
     if (std::wstring shader = shader_package_for(path); !shader.empty())
         return shader;
@@ -407,7 +485,8 @@ static std::wstring redirect_for(const std::string &path) {
         outfit = wear_serve(file); // a chosen state of wear (never with a mod or an outfit on that costume)
     if (!outfit.empty()) // another costume's body, before a mod
         variant = outfit;
-    std::wstring target = parts_serve(file, variant);
+    // the unworn costume's own colors (its outfit's hair) are not for the face of the one worn, whose hair color it gets
+    std::wstring target = unworn ? std::wstring() : set_unworn(a.character, file) ? hair_serve(file, variant) : parts_serve(file, variant);
     std::string from = variant.empty() ? "" : !outfit.empty() ? " <- " + utf8(outfit.substr(cache_folder().size() + 1)) : " <- " + utf8(variant.substr(mods_folder().size() + 1));
     std::string entry = file + from +
                         (!target.empty() ? " (recolored)" : variant.empty() ? " (game)" : "");
@@ -450,17 +529,31 @@ static std::wstring open_archive(const std::wstring &path) {
     archive_opening(game_archive(name), target.empty() ? path : target);
     return target;
 }
+// The file served; invalid: none, or it was deleted just now (the cache tidied): the game's own is opened, for the game stops at a file it cannot open.
+static HANDLE open_target(const std::wstring &target, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disposition, DWORD flags, HANDLE templ) {
+    if (target.empty())
+        return INVALID_HANDLE_VALUE;
+    std::shared_ptr<Linked> list; // a composed archive read from the game's and the mods' own files (linked.cpp)
+    HANDLE h = linked_open(target, list) ? originalCreateFileW(target.c_str(), access, share, sa, disposition, flags, templ) : INVALID_HANDLE_VALUE;
+    if (h != INVALID_HANDLE_VALUE && list && !linked_serve(h, list))
+        CloseHandle(h), h = INVALID_HANDLE_VALUE;
+    if (h == INVALID_HANDLE_VALUE)
+        log_line(("Not opened, the game's own instead: " + utf8(target.substr(target.find_last_of(L"\\/") + 1))).c_str());
+    return h;
+}
 static HANDLE WINAPI create_file_a(LPCSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disposition, DWORD flags,
                                    HANDLE templ) {
     std::wstring target = path && maybe_archive(path) ? open_archive(from_acp(path)) : std::wstring();
-    if (!target.empty())
-        return originalCreateFileW(target.c_str(), access, share, sa, disposition, flags, templ);
+    if (HANDLE h = open_target(target, access, share, sa, disposition, flags, templ); h != INVALID_HANDLE_VALUE)
+        return h;
     return originalCreateFileA(path, access, share, sa, disposition, flags, templ);
 }
 static HANDLE WINAPI create_file_w(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disposition, DWORD flags,
                                    HANDLE templ) {
     std::wstring target = path && maybe_archive(path) ? open_archive(path) : std::wstring();
-    return originalCreateFileW(target.empty() ? path : target.c_str(), access, share, sa, disposition, flags, templ);
+    if (HANDLE h = open_target(target, access, share, sa, disposition, flags, templ); h != INVALID_HANDLE_VALUE)
+        return h;
+    return originalCreateFileW(path, access, share, sa, disposition, flags, templ);
 }
 // Opens a file past the redirect (the parts worker's own reads and writes). write: create or replace; existing: open an
 // existing file to set its time.
@@ -480,5 +573,6 @@ bool install_file_hooks() {
         MH_EnableHook(w) != MH_OK)
         return log_line("CreateFile hooks failed; costume mods disabled"), false;
     log_line("CreateFile hooks enabled");
+    install_linked_hooks();
     return true;
 }

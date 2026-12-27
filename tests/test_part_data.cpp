@@ -44,6 +44,30 @@ int main() {
         std::vector<PartState> st = part_states_from(d, {{"top", "off 1,2,3 hide"}, {"skirt", "off 1,2,3 hide"}});
         assert(st[0].hidden && !st[1].hidden); // only a part with Hide=1
     }
+    { // a part that can be moved: its middle, where it sits on each wearer, and off that place the panel's own
+        std::vector<PartDef> d = parts_parse("[cap]\nHide=1\nMove=0,160.5,-1\nFit=Helena 0.5,-0.2,3,104\nFit=Helena.Asia 1,0,0,100\nFit=Ada 1,2\nFit=Sherry\nTexture=a\\cap_BM\n"
+                                             "[bad]\nMove=1,2\nTexture=a\\bad_BM\n[far]\nMove=0,1e20,-1\nFit=Ada 51,0,0,100\nFit=Ada 0,0,0,501\nFit=Ada 0,0,0,0\nFit=Ada 0,0,0,1%\nTexture=a\\far_BM\n[still]\nFit=Helena 1,1,1,90\nTexture=a\\still_BM\n");
+        assert(d[0].movable && d[0].pivot[1] == 160.5f && d[0].pivot[2] == -1 && d[0].fits.size() == 2 && !d[1].movable && !d[3].movable);
+        assert(!d[2].movable && d[2].fits.size() == 1 && d[2].fits[0].second.size == 1); // slips are not taken, a hat made to vanish is
+        PartState s;
+        PartPlace at = part_place(d[0], s, "Helena.Usa");
+        assert(std::fabs(at.up - 0.5f) < 1e-6f && std::fabs(at.ahead + 0.2f) < 1e-6f && at.tilt == 3 && at.size == 104);
+        assert(part_place(d[0], s, "Helena.Asia").up == 1 && part_place(d[0], s, "Ada.A").none() && part_place(d[0], s, "Sherry.Monitor").none());
+        s.place.up = -0.5f, s.place.size = 110;
+        at = part_place(d[0], s, "Helena.Usa");
+        assert(at.up == 0 && std::fabs(at.size - 114.4f) < 1e-3f && part_place(d[3], s, "Helena.Usa").none()); // a part that cannot be moved stays
+        PartPlace place;
+        assert(part_state_parse("off 1,2,3 40 at=0.5,-1.2,-3,95 hide", on, rgb, &opacity, &hidden, &place) && hidden && std::fabs(opacity - 0.4f) < 1e-6f);
+        assert(place.up == 0.5f && place.ahead == -1.2f && place.tilt == -3 && place.size == 95);
+        assert(part_state_format(false, rgb, 0.4f, true, place) == "off 1,2,3 40 at=0.5,-1.2,-3,95 hide" && part_state_format(false, rgb, 1, false, PartPlace()) == "off 1,2,3");
+        assert(part_state_parse("on 1,2,3 at=0,0,0,100", on, rgb, &opacity, &hidden, &place) && place.none() && !hidden && opacity == 1);
+        for (const char *wrong : {"on 1,2,3 at=1,2,3", "on 1,2,3 at=1,2,3,100x", "on 1,2,3 at=nan,0,0,100", "on 1,2,3 40 at=0,0,0,100 40", "on 1,2,3 hide hide", "on 1,2,3 there"})
+            assert(!part_state_parse(wrong, on, rgb));
+        assert(part_state_parse("on 1,2,3 at=99,-99,99,1", on, rgb, &opacity, &hidden, &place) && place.up == kPlaceShift && place.ahead == -kPlaceShift && place.tilt == kPlaceTilt &&
+               place.size == 100 - kPlaceSize); // an edited row: within what the panel offers
+        std::vector<PartState> st = part_states_from(d, {{"cap", "off 1,2,3 at=1,0,0,100"}, {"still", "off 1,2,3 at=1,0,0,100"}});
+        assert(st[0].place.up == 1 && st[2].place.none());
+    }
     assert(parts_section("Sherry", "Asia") == "Parts Sherry/Asia");
 
     // the layers a texture gets: parts that are on, in data order, skin only for the game's own costume
@@ -68,6 +92,19 @@ int main() {
     rows.emplace_back("gun", part_reset_row(defs[4], rows));
     assert(rows.back().second == "off 50,50,50" && !part_states_from(defs, rows)[4].on);
     assert(part_reset_row(defs[2], rows).empty()); // no group: the row just goes
+    { // the hair color a worn mod brings: until her hair has a row of its own, "off" (her own color) included
+        std::vector<PartDef> her = parts_parse("[hair]\nDefault=123,105,88\nTexture=a\\pl_hair_BM\n[dress]\nTexture=a\\pl_dress_BM\n");
+        std::vector<PartState> st = part_states_from(her, {}, "on 27,28,34 85");
+        assert(st[0].on && std::fabs(st[0].rgb[2] - 34 / 255.0f) < 1e-6f && st[0].opacity == 0.85f && !st[1].on);
+        assert(!part_states_from(her, {})[0].on && !part_states_from(her, {{"hair", "off 123,105,88"}}, "on 27,28,34")[0].on);
+        assert(part_states_from(her, {{"hair", "on 255,0,0"}}, "on 27,28,34")[0].rgb[0] == 1);
+        // and a cutscene's face takes that color, and nothing else, on the chapter's own costume's hair
+        std::vector<PartDef> stage = parts_parse("[coat]\nTexture=a\\coat_BM\n[hair]\nTexture=a\\other_hair_BM\n");
+        std::vector<PartState> cut = hair_states(her, part_states_from(her, {{"dress", "on 1,2,3"}}, "on 255,28,34"), stage);
+        assert(cut.size() == 2 && !cut[0].on && cut[1].on && cut[1].rgb[0] == 1);
+        assert(hair_states(her, part_states_from(her, {}), stage).empty() && hair_states(her, part_states_from(her, {}, "on 1,2,3"), {}).empty());
+        assert(!part_states_from(her, {}, "on black")[0].on && !part_states_from({her[1]}, {}, "on 27,28,34")[0].on);
+    }
     // 0.2.0 [Parts] lines: Character.Costume.Part=r,g,b becomes "on r,g,b" on the part of that name or alias
     std::string ch, co, part, state;
     assert(part_line_migrate("Sherry.Asia.Holster", "200,0,0", ch, co, part, state) && ch == "Sherry" && co == "Asia" && part == "Holster" &&
@@ -104,6 +141,8 @@ int main() {
     // RE6's own stockings ride along (Stocking=, the [Stockings] row); a bad row makes the preset unreadable
     assert(preset_decode({"Format=2", "Stocking=on 20,18,18 15 thigh m=sheer p=fishnet"}, snap) && snap.stocking == "on 20,18,18 15 thigh m=sheer p=fishnet");
     assert(preset_encode(snap).back() == "Stocking=on 20,18,18 15 thigh m=sheer p=fishnet");
+    assert(preset_decode({"Format=2", "Part.cap=off 1,2,3 at=0.5,0,-3,95 hide"}, snap) && snap.parts == std::vector<std::string>{"cap=off 1,2,3 at=0.5,0,-3,95 hide"});
+    snap = PresetSnapshot();
     assert(!preset_decode({"Format=2", "Stocking=sometimes"}, snap));
     { // every choice: mod, outfit, figure, wear; one the preset lacks is left as it is
         PresetSnapshot all, now;
@@ -137,6 +176,20 @@ int main() {
     assert(!preset_shuffle_due(false, 0, 3, false) && !preset_shuffle_due(true, 3, 3, false) && preset_shuffle_due(true, 3, 4, false));
     assert(!preset_shuffle_due(true, 3, 4, true)); // a mod chosen in the figure viewer: no draw
     assert(!preset_name_valid(kPresetShuffle)); // never a saved preset's name
+    { // Ada A's looks on Carla and back: own clothes and mods become an outfit there, Carla's outfit her own clothes
+        auto look = [](const char *mod, const char *outfit) { PresetSnapshot s; s.mod = mod, s.outfit = outfit; return s; };
+        auto body = [](const std::string &mod, uint8_t id) { return mod == "Both" || (mod == "A only" && id == 0x00) || (mod == "Carla only" && id == 0x02); };
+        auto is = [&](const PresetSnapshot &s, const char *mod, const char *outfit) { return s.mod == mod && s.outfit == outfit; };
+        const char *rows[][4] = {{"original", "own", "original", "Ada.A"}, {"A only", "own", "original", "Ada.A@A only"}, {"Both", "own", "Both", "own"},
+                                 {"original", "Ada.Carla", "original", "own"}, {"original", "Ada.Carla@Carla only", "Carla only", "own"},
+                                 {"original", "Sherry.Monitor@Gown", "original", "Sherry.Monitor@Gown"}, {"(shuffle)", "own", "(shuffle)", "own"}};
+        for (auto &r : rows) {
+            PresetSnapshot there = preset_worn_on(look(r[0], r[1]), 6, 0x00, 0x02, body);
+            assert(is(there, r[2], r[3]) && is(preset_worn_on(there, 6, 0x02, 0x00, body), r[0], r[1]));
+        }
+        PresetSnapshot old; // without clothes: over what is worn
+        assert(!preset_worn_on(old, 6, 0x00, 0x02, body).outfit && is(preset_worn_on(look("original", "own"), 6, 0x02, 0x02, body), "original", "own"));
+    }
     // an outfit: Helena's head parts and Sherry's body parts, "body skin" merged (Helena's grafted neck and Sherry's
     // body), Helena's boots and Sherry's face dropped (not worn), Sherry's mask under her folder
     std::vector<PartDef> helena = parts_parse("[hair]\nTexture=h\\hair_BM\n[boots]\nTexture=h\\boots_BM\n[skin]\n[body skin]\nGroup=skin\nTexture=h\\neck_skin_BM\n");
@@ -150,8 +203,49 @@ int main() {
     // a donor's hideable part stays hideable when the receiver has a part of the same name
     std::vector<PartDef> top = outfit_parts(parts_parse("[shirts]\nTexture=h\\top_BM\n"), parts_parse("[shirts]\nHide=1\nTexture=s\\top_BM\n"), "", {"s\\top_bm"});
     assert(top.size() == 1 && top[0].hideable);
+    top = outfit_parts(parts_parse("[cap]\nTexture=s\\cap_BM\n"), parts_parse("[cap]\nMove=0,160,0\nFit=Helena 1,0,0,100\nTexture=s\\cap_BM\n"), "", {"s\\cap_bm"}); // nor does it stop being movable
+    assert(top.size() == 1 && top[0].movable && top[0].pivot[1] == 160 && top[0].fits.size() == 1);
     // and one of a name the receiver has, but does not wear now, starts with its own color
     top = outfit_parts(parts_parse("[shirts]\nDefault=255,0,0\nTexture=h\\top_BM\n"), parts_parse("[shirts]\nDefault=0,0,255\nTexture=s\\top_BM\n"), "", {"s\\top_bm"});
     assert(top.size() == 1 && top[0].color[2] == 1 && top[0].color[0] == 0);
+    // a group of the receiver's of which nothing is worn is not there: a donor's part of its name starts with its own color
+    top = outfit_parts(parts_parse("[shirt]\nDefault=128,128,128\n[blouse]\nGroup=shirt\nTexture=h\\top_BM\n"), parts_parse("[shirt]\nDefault=0,0,255\nTexture=s\\top_BM\n"), "", {"s\\top_bm"});
+    assert(top.size() == 1 && top[0].color[2] == 1 && top[0].color[0] == 0);
+    // a donor's part in a group stays in it when the receiver has one of its name (Leon EX1's own hat)
+    top = outfit_parts(parts_parse("[hat]\nTexture=h\\hat_BM\n"), parts_parse("[hat set]\nHide=1\n[hat]\nGroup=hat set\nHide=1\nTexture=s\\cap_BM\n"), "", {"h\\hat_bm", "s\\cap_bm"});
+    assert(top.size() == 2 && top[0].name == "hat" && top[0].group == "hat set" && top[0].hideable && top[1].name == "hat set");
+    // what a costume itself has on the head (Hide=head): hidden in the head's archive alone, by itself under an outfit that has something there,
+    // until a row says otherwise; it keeps its own row beside an outfit's part of its name, and a body part of its map is not worn
+    std::vector<PartDef> ex = parts_parse("[flower]\nDefault=1,2,3\nHide=head\nTexture=a\\flower_BM\n[belts]\nHide=1\nTexture=a\\Flower_BM\n");
+    std::vector<PartDef> gown = parts_parse("[flower]\nTexture=s\\dress_BM m.z 1\n"), hat = parts_parse("[hat]\nHide=1\nMove=0,160,0\nTexture=s\\cap_BM\n[flower]\nTexture=s\\dress_BM m.z 1\n");
+    const std::set<std::string> dressed = {"a\\flower_bm", "s\\dress_bm", "s\\cap_bm"};
+    assert(ex[0].onHead && ex[0].hideable && !ex[0].away && !ex[1].onHead && !part_states_from(ex, {})[0].hidden);
+    top = outfit_parts(ex, gown, "", dressed); // nothing on the outfit's head: it stays, and can be hidden
+    assert(top.size() == 2 && top[0].name == "costume flower" && top[0].hideable && !top[0].away && top[1].name == "flower" && !top[1].hideable);
+    top = outfit_parts(ex, hat, "", dressed);
+    assert(top.size() == 3 && top[0].away && part_states_from(top, {})[0].hidden && !part_states_from(top, {{"costume flower", "off 1,2,3"}})[0].hidden);
+    assert(part_states_from(top, {{"costume flower", "nonsense"}})[0].hidden && part_default(top[0]).hidden && !part_default(top[1]).hidden);
+    // Hide=face: under the outfit's hat too, until a row hides it
+    ex = parts_parse("[glasses]\nHide=face\nTexture=a\\flower_BM\n");
+    top = outfit_parts(ex, hat, "", dressed);
+    assert(ex[0].onHead && ex[0].hideable && !ex[0].covers && top[0].hideable && !top[0].away && !part_states_from(top, {})[0].hidden);
+    assert(part_states_from(top, {{"glasses", "off 1,2,3 hide"}})[0].hidden);
+    // Hide=cover: hair and face are not whole under it, so only what an outfit has there takes its place
+    ex = parts_parse("[cap]\nHide=cover\nTexture=a\\flower_BM\n");
+    assert(ex[0].onHead && !ex[0].hideable && !outfit_parts(ex, gown, "", dressed)[0].hideable);
+    top = outfit_parts(ex, hat, "", dressed);
+    assert(top[0].name == "cap" && top[0].hideable && part_states_from(top, {})[0].hidden);
+    // a group with Hide= and Move= of its own: its row says it for the member that has them, the others stay as they are
+    std::vector<PartDef> set = parts_shown(parts_parse("[hat set]\nHide=1\nMove=0,160,0\n[hat]\nGroup=hat set\nHide=1\nMove=0,160,0\nTexture=s\\cap_BM c.z 1\n[hat trim]\nGroup=hat set\nTexture=s\\cap_BM c.z 2\n"));
+    assert(set.size() == 3 && set[0].hideable && set[0].movable);
+    std::vector<PartState> given = part_states_from(set, {{"hat set", "off 1,2,3 at=1,0,0,90 hide"}});
+    assert(given[0].hidden && given[1].hidden && given[1].place.size == 90 && !given[2].hidden && given[2].place.none());
+    // the kinds the panel shows together: the first word known decides, a name unknown is clothing
+    assert(part_kind("dress") == kClothes && part_kind("jacket body") == kClothes && part_kind("bodysuit") == kClothes && part_kind("kurage") == kClothes && part_kind("cape") == kClothes);
+    assert(part_kind("hat trim") == kHeadwear && part_kind("cap") == kHeadwear && part_kind("headband set") == kHeadwear && part_kind("hair pin set") == kHeadwear && part_kind("earrings") == kHeadwear);
+    assert(part_kind("hair") == kBody && part_kind("head") == kBody && part_kind("sunglasses") == kHeadwear && part_kind("glass") == kMetal && part_kind("glove studs") == kShoes);
+    assert(part_kind("cords") == kTrims && part_kind("arm bands") == kTrims && part_kind("gems") == kMetal && part_kind("glassblend") == kMetal && part_kind("accessories") == kMetal);
+    assert(part_kind("belt and pouch") == kGear && part_kind("armor") == kGear && part_kind("holster and straps") == kGear && part_kind("heels") == kShoes && part_kind("gloves") == kShoes);
+    assert(part_kind("briefs") == kUnderwear && part_kind("tights") == kUnderwear && part_kind("body skin") == kBody && part_kind("eyelash") == kBody && part_kind("arms") == kBody && part_kind("skin") == kBody);
     puts("test_part_data: ok");
 }

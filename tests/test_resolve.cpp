@@ -1,6 +1,7 @@
 // src/resolve.h on real executables: test_resolve [BH6.exe...] lays each file out as in memory and resolves it. In the
 // 1.0.6 Steam build (PE timestamp 0x51960399) every address must be the one read from its disassembly, also when
 // another mod's jump is over a hooked function's first bytes. Other builds are reported. Without files: nothing to do.
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <fstream>
@@ -34,7 +35,7 @@ static int wrong_106(const Addresses &a) {
         X(vertexBind, 0xf3651f), X(vertexNext, 0xf36536), X(size7, 0xf36d14), X(size3, 0xf36d64), X(sizeNext, 0xf36ded), X(figureTable, 0x172f0b8),
         X(switchCall, 0x9fbb63), X(switchFigure, 0x9f6f50), X(letObjectsGo, 0x9f3de0), X(releaseGroup, 0x588280), X(loader, 0x17c6218),
         X(notices, 0x186465c), X(figureLeft, 0x537ba0), X(loadCall, 0x9fb9ce), X(loadFigure, 0x58ce30), X(requestArchive, 0x589380),
-        X(forgetResource, 0xf25e60),
+        X(forgetResource, 0xf25e60), X(chainDti, 0x1867ccc), X(chainCollisionDti, 0x186796c),
 #undef X
     };
     int wrong = 0;
@@ -59,6 +60,12 @@ int main(int argc, char **argv) {
         for (uint32_t f : {a.createPlayer, a.stageCostumes, a.release}) // hooked by another mod before Wardrobe starts
             memcpy(&image[f - base], "\xe9\x11\x22\x33\x44", 5);
         wrong += wrong_106(resolve_game(image.data(), base));
+        const std::string chain("\0rCnsTinyChain", 14); // without this class only the chains are left out
+        const auto named = std::search(image.begin(), image.end(), chain.begin(), chain.end());
+        if (named != image.end())
+            named[1] = 'x';
+        const Addresses b = resolve_game(image.data(), base);
+        wrong += b.ok(Group::Chains) || b.chainDti || !b.ok(Group::Reload) || !b.ok(Group::Core);
         image[a.modelFlags - base + 7] ^= 1; // other code there: not found, not misread
         wrong += resolve_game(image.data(), base).ok(Group::Core);
     }

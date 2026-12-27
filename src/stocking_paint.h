@@ -461,7 +461,7 @@ inline bool stocking_body_tex(std::vector<uint8_t> &file, const LegCoords &c, co
         float keep = std::clamp(0.5f + in / j.soft, 0.0f, 1.0f);
         if (keep <= 0)
             return 0.0f;
-        const float ring = zone ? torso_ring(j.body.torso.data(), c.length_at(i)) : arm_ring(j.body.torso.data(), c.along_at(i), j.marks.armLength);
+        const float ring = zone ? torso_ring(j.body.torso.data(), c.length_at(i)) : arm_ring(j.body.torso.data());
         float cb[3] = {0, 0, 0}, cg[3] = {0, 0, 0}, sb[3] = {0, 0, 0}, sg[3] = {0, 0, 0}, rb = 0, rg = 0;
         float ab = share < 1 ? stocking_texel(j.body, c.turn_at(i), c.length_at(i), c.radius_at(i), cb, specular ? sb : nullptr, relief ? &rb : nullptr, nullptr, zone, ring) : 0;
         float ag = share > 0 ? stocking_texel(j.glove, c.turn_at(i), c.length_at(i), c.radius_at(i), cg, specular ? sg : nullptr, relief ? &rg : nullptr, nullptr, zone, ring) : 0;

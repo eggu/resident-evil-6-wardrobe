@@ -6,7 +6,7 @@
 
 int main() {
     // every section the panel writes is kept over a restart
-    for (const char *name : {"Preset", "Preset shuffle off", "Stocking preset", "Stocking shuffle off", "Shuffle off", "Stockings", "Parts Ada A", "Tint Ada A @ Mod"})
+    for (const char *name : {"Preset", "Preset shuffle off", "Preset removed", "Stocking preset", "Stocking shuffle off", "Shuffle off", "Stockings", "Briefs", "Parts Ada A", "Tint Ada A @ Mod"})
         assert(kept_section(name));
     assert(!kept_section("Costumes"));
     // class ids match the registrations in BH6.exe
@@ -56,6 +56,7 @@ int main() {
     assert(modinfo_name("addonfor = Pack\nname = Blue\n") == "Pack - Blue" && modinfo_name("author=x").empty());
     assert(modinfo_value("name=A\r\nstockings=yes\r\nwears=Ada.A", "stockings") == "yes");
     assert(modinfo_value("stockings=yes\r\nstocking=on 1,2,3 30 tights B=sheer;;1\r\n", "stocking") == "on 1,2,3 30 tights B=sheer;;1");
+    assert(modinfo_value("body=Sherry\r\nfigure=150,95,105,110,100\r\n", "figure") == "150,95,105,110,100");
     assert(modinfo_value("name=A\r\nWears = Ada.A\r\n", "wears") == "Ada.A" && modinfo_value("name=A", "wears").empty());
     assert(modinfo_name(std::string("\xff\xfen\0a\0m\0e\0=\0Z\0", 14)) == "Z");
     Variant pack{"Pack", {{"upl00leonusa.arc", L"a"}, {"upl00headleonusa.arc", L"b"}, {"upltex0000_0.arc", L"c"}, {"upl01helenausa.arc", L"d"}}};
@@ -96,5 +97,6 @@ int main() {
                               "0100\\model\\pl0003", "0000\\model\\pl0003_2"})
         assert(stage_head(pl + other) == -1);
     assert(stage_head("data\\event\\face\\pl0000\\cs_pl0000") == -1 && stage_head("") == -1);
+    assert(step_choice(0, 3, 1) == 1 && step_choice(2, 3, 1) == 0 && step_choice(0, 3, -1) == 2 && step_choice(0, 1, -1) == 0 && step_choice(0, 0, 1) == 0);
     puts("test_costumes: ok");
 }

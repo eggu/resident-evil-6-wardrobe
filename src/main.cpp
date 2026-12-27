@@ -15,7 +15,7 @@
 #include "imgui_impl_win32.h"
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
-const char *const kVersion = "RE6 Wardrobe 1.0.0";
+const char *const kVersion = "RE6 Wardrobe 1.1.0";
 static const unsigned kRendererDevice = 0x100;
 
 static CRITICAL_SECTION settingsLock, guiLock;
@@ -31,6 +31,12 @@ static wchar_t iniPath[MAX_PATH + 32], logPath[MAX_PATH + 32];
 static char panelKeyName[32] = "F8";
 static wchar_t folder[MAX_PATH];
 static unsigned panelKey = VK_F8;
+static struct FigureKey { // the figure viewer: the mod before or after the one worn
+    const char *setting;
+    int step;
+    char name[32];
+    unsigned key; // 0: off
+} figureKeys[] = {{"PreviousModKey", -1, "-", VK_OEM_MINUS}, {"NextModKey", 1, "=", VK_OEM_PLUS}};
 static LONG panel = 0;
 static HWND gameWindow;
 static WNDPROC oldWndProc;
@@ -44,6 +50,7 @@ void log_line(const char *line) {
     }
 }
 const char *panel_key_name() { return panelKeyName; }
+const char *figure_key_name(int step) { return figureKeys[step > 0].name; }
 bool tone_enabled() { return toneEnabled; }
 void set_tone_enabled(bool on) { toneEnabled = on; }
 int tone_brightness() { return toneBrightness; }
@@ -55,8 +62,8 @@ uint8_t saved_story_choice(int c) { return c >= 0 && c < kCharacters ? storyChoi
 // stages draw black or with missing parts.
 uint8_t story_choice(int c) { return story_shaders_ready() ? saved_story_choice(c) : kGameDefault; }
 void set_story_choice(int c, uint8_t costume) {
-    if (c >= 0 && c < kCharacters)
-        storyChoice[c] = costume;
+    if (c >= 0 && c < kCharacters && storyChoice[c].exchange(costume) != costume)
+        parts_changed(); // a cutscene face's hair follows the costume worn (cutscene_hair)
 }
 std::map<int, std::string> mod_choices() {
     EnterCriticalSection(&settingsLock);
@@ -153,6 +160,10 @@ static unsigned parse_key(const char *name) {
         if (n >= 1 && n <= 24)
             return VK_F1 + n - 1;
     }
+    static const struct { char sign; unsigned key; } kSigns[] = {{'-', VK_OEM_MINUS}, {'=', VK_OEM_PLUS}, {'[', VK_OEM_4}, {']', VK_OEM_6}, {',', VK_OEM_COMMA}, {'.', VK_OEM_PERIOD}};
+    for (const auto &s : kSigns)
+        if (name[0] == s.sign && !name[1])
+            return s.key;
     if (name[0] && !name[1] && isalnum((unsigned char)name[0]))
         return (unsigned)toupper((unsigned char)name[0]);
     if (name[0] == '0' && (name[1] == 'x' || name[1] == 'X')) {
@@ -206,6 +217,16 @@ static void load_settings() {
                 snprintf(panelKeyName, sizeof panelKeyName, "%s", value.c_str());
             } else
                 log_line("PanelKey not understood; using F8");
+        } else if (section == "[keys]") {
+            for (FigureKey &k : figureKeys)
+                if (lower(key) == lower(k.setting)) {
+                    const bool off = lower(value) == "off";
+                    const unsigned parsed = off ? 0 : parse_key(value.c_str());
+                    if (off || parsed)
+                        k.key = parsed, snprintf(k.name, sizeof k.name, "%s", value.c_str());
+                    else
+                        log_line((std::string(k.setting) + " not understood; using " + k.name).c_str());
+                }
         } else if (section == "[story]" && lower(key) == "method") {
             // 0.3.2 test builds wrote Method=class|archive; only the class switch remains
         } else if (section == "[story]") {
@@ -240,7 +261,8 @@ void save_settings() {
     if (!f)
         return log_line("Could not write the INI");
     fprintf(f, "[Keys]\r\n; Opens the panel: F1-F24 or a single letter/digit\r\nPanelKey=%s\r\n"
-               "[Story]\r\n; Campaign costume per character: Game (the game's choice) or a costume name\r\n", panelKeyName);
+               "; In the figure viewer, the previous and the next mod: the same keys, one of - = [ ] , . or off\r\nPreviousModKey=%s\r\nNextModKey=%s\r\n"
+               "[Story]\r\n; Campaign costume per character: Game (the game's choice) or a costume name\r\n", panelKeyName, figureKeys[0].name, figureKeys[1].name);
     for (int c = 0; c < kCharacters; c++)
         fprintf(f, "%s=%s\r\n", kCharacterInfo[c].key, format_choice(c, storyChoice[c]).c_str());
     fprintf(f, "[Mods]\r\n; Character.Costume=mod folder below Wardrobe\\_mods\r\n");
@@ -357,6 +379,13 @@ static void poll_keys() {
         log_line(panel ? "Settings panel opened" : "Settings panel closed");
     }
     down = now;
+    static bool held[2];
+    for (int i = 0; i < 2; i++) {
+        const bool pressed = figureKeys[i].key && (GetAsyncKeyState(figureKeys[i].key) & 0x8000);
+        if (pressed && !held[i] && GetForegroundWindow() == gameWindow && !(panel && ImGui::GetIO().WantTextInput) && figure_viewer_active())
+            step_figure_mod(figureKeys[i].step);
+        held[i] = pressed;
+    }
 }
 
 // ---- Fonts: the default font plus Hangul for mod folder names and the Korean panel ----
@@ -415,6 +444,8 @@ static void draw_frame(IDirect3DDevice9 *device) {
     ImGui::NewFrame();
     if (panel)
         draw_panel();
+    if (note_showing())
+        draw_note();
     ImGui::Render();
     IDirect3DSurface9 *back = nullptr, *target = nullptr, *depth = nullptr;
     IDirect3DStateBlock9 *state = nullptr;
@@ -456,7 +487,7 @@ static HRESULT WINAPI present(IDirect3DDevice9 *device, const RECT *src, const R
         ImGui::GetIO().MouseDrawCursor = capturing();
         keep_costume_models();
         null_texture_log();
-        if (panel)
+        if (panel || note_showing())
             draw_frame(device);
         // closed: held back from the first frame it opens
         InterlockedExchange(&panelHolds, !capturing() || ImGui::GetIO().WantCaptureMouse || ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow));

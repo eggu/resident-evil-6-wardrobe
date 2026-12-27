@@ -3,7 +3,8 @@
 The garments were told apart on renders of the models colored by material and on the maps with each mesh group's
 UV triangles drawn over them (tools/re6_parts.py review). A split lists its members in order; every LOD0 triangle that
 draws on the map goes to the first member whose select(key, height) takes it, key = (model, material, mesh id) and
-height the triangle's mean model height (feet at 0, head near 150). 'group' puts the members under a group row (the
+height the triangle's mean model height (feet at 0, head near 150); one made by on_map gets the triangle's middle on the map
+instead of both. 'group' puts the members under a group row (the
 texture's old whole-map name, so 0.2.0 colors keep working); a member given as (name, select, group) sits in that
 group instead (the skin parts go in "skin", which the panel shows only for the game's own costume).
 A member whose select is SKIN_SPOT takes the skin painted on a garment instead of triangles: the bare foot seen
@@ -27,6 +28,14 @@ def below(h):
     return lambda k, y: y < h
 
 
+def on_map(*boxes):
+    """Those with their middle in one of these boxes of the map: (left, top, right, bottom), 0 to 1."""
+    def select(u, v):
+        return any(a <= u < c and b <= v < d for a, b, c, d in boxes)
+    select.by_place = True
+    return select
+
+
 def rest(k, y):
     return True
 
@@ -34,6 +43,7 @@ def rest(k, y):
 SKIN = 'skin'
 SKIN_SPOT = 'skin spot'
 SHOE_OPENING = {'members': [('arms', SKIN_SPOT, SKIN), ('accessories', rest)]}  # "arms": the map of her legs and feet too
+EYE_PATCH = {'members': [('eye patch', on_map((0.335, 0.93, 1, 1), (0.42, 0.09, 0.75, 0.249))), ('hat', rest)]}
 CURATED = {
     # Helena, USA: the body map holds her skin (arms, chest, hands), the pouches on her hips with her shoes, and her trousers
     ('Helena', 'Usa', 'pl0100_00body_BM'): {'group': 'body', 'members': [
@@ -56,6 +66,13 @@ CURATED = {
     # Sherry, Extra 1 and 2: shoes and socks, harness and holster
     ('Sherry', 'Omake00', 'pl0590_00shoes_BM'): {'group': 'shoes', 'members': [('socks', material(5)), ('shoe', rest)]},
     ('Sherry', 'Omake01', 'pl0570_00shoes_BM'): {'group': 'shoes', 'members': [('socks', material(5)), ('shoe', rest)]},
+    # Sherry, Extra 1 and 2, and Helena's: what they have on the head is on the map of their holster and belts
+    ('Sherry', 'Omake00', 'pl0590_00Holster_BM'): {'members': [('headband', model('pl0593')), ('holster', rest)]},
+    ('Sherry', 'Omake01', 'pl0590_00Holster_BM'): {'members': [('headband', model('pl0573')), ('holster', rest)]},
+    ('Helena', 'Omake00', 'pl0190_24_prop_BM'): {'members': [('cap', model('pl0193')), ('gear', rest)]},
+    ('Helena', 'Omake01', 'pl0170_24_prop_BM'): {'members': [('cap', model('pl0173')), ('gear', rest)]},
+    # Leon, Extra 1 and 2: the eye patch and the two ends of its band are on the hat's map, with the hat's material
+    ('Leon', 'Omake00', 'pl0070_00hat_BM'): EYE_PATCH, ('Leon', 'Omake00', 'pl0090_00hat_BM'): EYE_PATCH, ('Leon', 'Omake01', 'pl0070_00hat_BM'): EYE_PATCH,
     # Ada, China: the shirt map holds her neckline's skin; the trousers map her boots
     ('Ada', 'A', 'pl0600_04shirt_BM'): {'group': 'shirt', 'members': [('neckline', material(3), SKIN), ('blouse', rest)]},
     ('Ada', 'A', 'pl0600_05pants_BM'): {'group': 'pants', 'members': [('boots', material(5)), ('trousers', rest)]},
@@ -85,5 +102,5 @@ GROUPS = {
     'acs': (None, 'accessories'), 'prop': (None, 'gear'), 'komono': (None, 'accessories'), 'globe': (None, 'gloves'),
     'shats': (None, 'shirt'), 'eqipment': (None, 'equipment'), 'botom': (None, 'bottom'), 'hige': (None, 'beard'),
     'sode': (None, 'sleeves'), 'sord': (None, 'sword'), 'hairtest': (None, 'hair'), 'eyes': (None, 'eyes'),
-    'eyecov': (None, 'eye shine'), 'bodytols': (None, 'bodysuit'), 'oldbody': (None, 'old bodysuit'),
+    'glass': ('sunglasses', 'glass'), 'glassblend': ('sunglasses', 'glassblend'), 'eyecov': (None, 'eye shine'), 'bodytols': (None, 'bodysuit'), 'oldbody': (None, 'old bodysuit'),
 }

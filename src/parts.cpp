@@ -20,12 +20,13 @@ struct Served {
     std::wstring cache, variant; // the composed file; the mod file it was made from (empty: the game's)
 };
 static std::map<std::string, Served> served;                  // lower-case archive name -> composed copy
+static std::map<std::string, Served> servedHair;              // the same of the sets of costumes not worn (cutscene_hair)
 static std::map<int, std::vector<std::string>> textureLists; // the Tint list per costume, filled on demand
 static std::string status = "Starting";
 static uint64_t limitBytes = 2048ull << 20;
 static HANDLE wake;
 static volatile LONG fullPass = 1; // a change of parts, tints or mods: compose the archives too (not for a blink or a load)
-static const char *const kRecolorVersion = "r16|"; // part of every cache name: a new recolor makes new files (r16: raised stocking trims, a body's hem thinner and sheer)
+static const char *const kRecolorVersion = "r20|"; // part of every cache name: a new recolor makes new files (r20: even sleeves, dark cloth without steps)
 // Part and stocking data per costume (character << 8 | costume), read once at start and never changed: any thread reads it.
 static std::map<int, std::vector<PartDef>> partData;
 static std::map<int, StockingData> stockingData;
@@ -81,12 +82,14 @@ void parts_changed() {
     if (wake)
         SetEvent(wake);
 }
-std::wstring parts_serve(const std::string &file, const std::wstring &variant) {
+static std::wstring serve_from(const std::map<std::string, Served> &made, const std::string &file, const std::wstring &variant) {
     return locked([&] {
-        auto hit = served.find(file);
-        return hit != served.end() && hit->second.variant == variant ? hit->second.cache : std::wstring();
+        auto hit = made.find(file);
+        return hit != made.end() && hit->second.variant == variant ? hit->second.cache : std::wstring();
     });
 }
+std::wstring parts_serve(const std::string &file, const std::wstring &variant) { return serve_from(served, file, variant); }
+std::wstring hair_serve(const std::string &file, const std::wstring &variant) { return serve_from(servedHair, file, variant); }
 
 // ---- Part data ----
 static std::wstring parts_folder(int character, uint8_t costume) {
@@ -278,11 +281,12 @@ static void body_owner(int &character, uint8_t &costume) {
     if (outfit_choice(character, costume, donor, donorCostume))
         character = donor, costume = donorCostume;
 }
+bool stockings_left_out() { return stockingData.empty(); }
 const StockingData *stocking_data(int character, uint8_t costume) {
     if (outfit_from_mod(character, costume) && !stockings_fit(character, costume)) // a costume mod's own legs: no stocking map fits them
         return nullptr;
     const ModData *mod = mod_data(worn_mod_folder(character, costume));
-    if (mod && !mod->legs.textures.empty() && !stockingData.empty()) // the mod without stockings has none for a costume either
+    if (mod && !mod->legs.textures.empty() && !stockings_left_out()) // the mod without stockings has none for a costume either
         return &mod->legs;
     body_owner(character, costume);
     auto it = stockingData.find(character << 8 | costume);
@@ -322,13 +326,27 @@ void set_stockings_debug(bool on) {
 }
 
 // ---- What each texture gets ----
-// The states of a costume's parts from its INI rows: a part's own row, else its group's (RE5's rule).
+// The states of a costume's parts from its INI rows: a part's own row, else its group's (RE5's rule), else for her hair the worn mod's
+// color, unless she tinted that map by hand.
 std::vector<PartState> part_states(int character, uint8_t costume) {
     const std::vector<PartDef> *defs = part_defs(character, costume);
     const CostumeInfo *info = find_costume(character, costume);
     if (!defs || !info)
         return {};
-    return part_states_from(*defs, ini_rows(parts_section(kCharacterInfo[character].key, info->suffix) + look_tag(character, costume)));
+    const std::string tag = look_tag(character, costume);
+    std::string hair = outfit_hair(character, costume);
+    if (!hair.empty())
+        for (const auto &r : ini_rows(tint_section(kCharacterInfo[character].key, info->suffix) + tag))
+            for (const PartDef &d : *defs)
+                for (const PartTexture &t : d.textures)
+                    if (d.name == kHairPart && lower(t.path) == lower(r.first))
+                        hair.clear();
+    return part_states_from(*defs, ini_rows(parts_section(kCharacterInfo[character].key, info->suffix) + tag), hair);
+}
+// A costume as Fit= names its wearer: "Helena.Usa".
+static std::string wearer_name(int character, uint8_t costume) {
+    const CostumeInfo *info = find_costume(character, costume);
+    return std::string(kCharacterInfo[character].key) + "." + (info ? info->suffix : "");
 }
 // One costume's wishes for the worker: parts, states, tints and the folder of its masks.
 struct Wish {
@@ -336,6 +354,8 @@ struct Wish {
     uint8_t costume = 0;
     const std::vector<PartDef> *defs = nullptr;
     std::vector<PartState> states;
+    outfit::Places places; // the parts moved on this wearer, by their color maps
+    bool paints = false;   // more than parts hidden or a hat's own place on her: its textures may be painted
     std::map<std::string, std::array<float, 3>> tints; // lower-case texture path -> multiplier
     std::map<std::string, std::array<float, 4>> repaints; // lower-case texture path -> color (0..1) and opacity
     bool skin = true;                                   // the game's own costume: its skin parts paint
@@ -354,7 +374,7 @@ static std::vector<Wish> wishes() {
             w.character = c, w.costume = info.id;
             w.defs = part_defs(c, info.id);
             if (w.defs)
-                w.states = part_states(c, info.id);
+                w.states = part_states(c, info.id), w.places = moved_maps(*w.defs, w.states, wearer_name(c, info.id));
             for (const auto &r : ini_rows(tint_section(kCharacterInfo[c].key, info.suffix) + look_tag(c, info.id))) {
                 float color[3], brightness, rgb[3], opacity;
                 bool paint = false;
@@ -363,9 +383,9 @@ static std::vector<Wish> wishes() {
                 else if (tint_controls_parse(r.second, color, brightness, rgb, &opacity))
                     w.tints[lower(r.first)] = {rgb[0], rgb[1], rgb[2]};
             }
-            bool any = !w.tints.empty() || !w.repaints.empty();
+            bool any = !w.tints.empty() || !w.repaints.empty(), hides = false;
             for (const PartState &s : w.states)
-                any = any || (s.on && s.opacity > 0) || s.hidden;
+                any = any || (s.on && s.opacity > 0), hides = hides || s.hidden;
             w.skin = !mods.count(c << 8 | info.id) || mod_brings_parts(c, info.id);
             w.legs = stockings_fit(c, info.id) ? stocking_data(c, info.id) : nullptr;
             int legsCharacter = c;
@@ -383,9 +403,29 @@ static std::vector<Wish> wishes() {
                     w.shape = figure_choice(c, info.id);
                 any = any || w.stocking.on || w.stocking.debug;
             }
-            if (any)
+            w.paints = any;
+            if (any || hides || !w.places.empty()) // a hat's own place on her too, or her own one's hiding, with no row saved
                 out.push_back(std::move(w));
         }
+    return out;
+}
+// The other costumes of each character with a story costume chosen, in its hair color alone: a cutscene's face takes its hair from
+// the chapter's own costume, whose map is not an Extra one's.
+static std::vector<Wish> cutscene_hair() {
+    std::vector<Wish> out;
+    for (int c = 0; c < kCharacters; c++) {
+        const uint8_t worn = story_choice(c);
+        const std::vector<PartDef> *defs = find_costume(c, worn) ? part_defs(c, worn) : nullptr;
+        for (int i = 0; defs && i < kCharacterInfo[c].costumeCount; i++) {
+            Wish w;
+            w.character = c, w.costume = kCharacterInfo[c].costumes[i].id, w.paints = true;
+            w.defs = w.costume == worn ? nullptr : part_defs(c, w.costume);
+            if (w.defs)
+                w.states = hair_states(*defs, part_states(c, worn), *w.defs);
+            if (!w.states.empty())
+                out.push_back(std::move(w));
+        }
+    }
     return out;
 }
 // Masks read by the worker, by full path (empty: unreadable), and their hashes.
@@ -487,12 +527,15 @@ static std::shared_ptr<const LabelMask> mask_of(const Wish &w, const std::string
         log_line(("Parts: mask not readable: " + utf8(path)).c_str());
     return masks[path] = loaded;
 }
+static outfit::Hidden hidden_of(const Wish &w, bool head) {
+    return hidden_maps(*w.defs, w.states, head, [&](const std::string &file) { return mask_of(w, file); });
+}
 // A look's part of the paint keys.
 static std::string stretched_look(const Wish &w) {
     std::string look = w.stocking.debug ? std::string("debug") : stocking_format(w.stocking);
     if (!w.stocking.debug && (w.stocking.stretch > 0 || w.stocking.ownBody || w.stocking.ownGlove))
         look += "|s6"; // a new ring table or stretched_denier: a new number
-    return w.shape.plain() ? look : look + "|f" + figure::format(w.shape);
+    return w.shape.plain() ? look : look + "|f" + figure::kFieldVersion + figure::format(w.shape);
 }
 // The paint one costume wants on a texture; false when none.
 // `worn`: a texture's path as loaded; an outfit's are renamed (outfit::texture_alias), the data names the donor's.
@@ -599,12 +642,16 @@ static std::map<size_t, TexturePaint> plan_of(const std::string &file, const std
                     break;
                 }
             }
-    for (const Wish &w : all) // parts hidden: the game's own costume's archives only (a mod's model is its own)
+    for (const Wish &w : all) // parts hidden or moved: the game's own costume's archives only (a mod's model is its own)
         if (w.defs && w.skin)
-            if (lower(body_archive(w.character, w.costume)) == lower(file)) {
-                std::set<std::string> maps = hidden_maps(*w.defs, w.states);
-                hide_plan(entries, maps, plan, maps.empty() ? nullptr : set_mrl(w.character, w.costume, entries));
-            }
+            for (size_t k = 0; k < 5; k++) // its body; its head's archive and the cutscenes', which hold one model; its hands'
+                if (costume_archives(w.character, w.costume)[k].file == lower(file)) {
+                    const outfit::Hidden maps = hidden_of(w, k == 1 || k == 2);
+                    if (k > 2 && std::none_of(entries.begin(), entries.end(), [&](const ArcEntry &e) { return e.type == kTexType && maps.count(lower(e.path.substr(e.path.rfind('\\') + 1))); }))
+                        continue; // nothing on this hand to hide: no copy of its archive is made
+                    const outfit::Places places = k ? outfit::Places() : w.places; // an outfit's hat is in the body
+                    hide_plan(entries, maps, plan, maps.empty() && places.empty() ? nullptr : set_mrl(w.character, w.costume, entries), places);
+                }
     return plan;
 }
 
@@ -626,25 +673,63 @@ std::vector<std::string> costume_textures(int character, uint8_t costume) {
     return locked([&] { return textureLists[id]; });
 }
 
+// The archives of the models a costume has in play: its body's, its head's and its hands' (not the cutscenes' head).
+static std::vector<std::string> model_archives(int character, uint8_t costume) {
+    return {body_archive(character, costume), head_archive(character, costume), hand_archive(character, costume, true), hand_archive(character, costume, false)};
+}
 // ---- The worker ----
 // One pass: every archive of every costume with a wish, composed when not cached yet; then the table is published.
 // `inUse`: outfit_pass's files (it ran first: recolors of an outfit's body archive are made from the composed file).
-static void run_pass(std::set<std::wstring> inUse) {
+static std::set<std::string> everPainted; // worker: lower-case paths painted this session, live or in an archive made for later loads
+// `reload`: the open figure waits for its files: they are made and published first, and it loads while the rest follow.
+static void run_pass(std::set<std::wstring> &inUse, bool reload) {
     locked([&] { return textureLists.clear(), 0; }); // the Tint lists and outfit parts read the composed files
     wear_pass(inUse);   // and of a chosen state of wear's texture sets
     figure_pass(inUse); // and of the figures dressed in another costume
-    std::vector<Wish> all = wishes();
-    std::map<std::string, std::wstring> redirects = mod_redirects();
-    std::map<std::string, Served> next;
-    std::set<std::string> files;
+    std::vector<Wish> all = wishes(), hair = cutscene_hair();
+    std::map<std::string, std::wstring> redirects = mod_redirects(), unworn = wear_files(); // no mod or outfit on what is not worn
+    std::map<std::string, Served> next, nextHair;
+    std::set<std::string> files, sets;
     unsigned made = 0, failed = 0;
     for (const Wish &w : all)
         for (const CostumeArchive &a : costume_archives(w.character, w.costume))
             files.insert(a.file);
+    for (const Wish &w : hair)
+        for (const CostumeArchive &a : costume_archives(w.character, w.costume))
+            if (!a.borrowed && a.file.compare(0, 6, "upltex") == 0)
+                sets.insert(a.file);
+    for (const Wish &w : hair)
+        for (const CostumeArchive &a : costume_archives(w.character, story_choice(w.character)))
+            sets.erase(a.file); // she wears it: served with all her colors
+    std::set<std::string> figures, plain; // the open figure's: of `files`, and those with nothing to paint now
+    if (reload)
+        for (const auto &c : figure_open_worn())
+            for (const CostumeArchive &a : costume_archives(c.first, c.second))
+                (files.count(a.file) ? figures : plain).insert(a.file);
+    std::vector<std::string> order(files.begin(), files.end());
+    std::stable_partition(order.begin(), order.end(), [&](const std::string &file) { return figures.count(file) > 0; });
+    auto figure_ready = [&] {
+        locked([&] {
+            for (const std::string &file : figures)
+                if (auto hit = next.find(file); hit != next.end())
+                    served[file] = hit->second;
+                else
+                    served.erase(file);
+            for (const std::string &file : plain) // the mod before this one may have had them painted
+                served.erase(file);
+            return 0;
+        });
+        figure_viewer_files_ready(), reload = false;
+    };
     LONG at = 0;
-    for (const std::string &file : files) {
-        step("Saving for later loads", at++, (LONG)files.size());
-        std::wstring variant, source = source_of(file, redirects, variant);
+    const size_t own = order.size();
+    order.insert(order.end(), sets.begin(), sets.end()); // last: only a cutscene's face shows them
+    for (const std::string &file : order) {
+        if (reload && (size_t)at == figures.size())
+            figure_ready();
+        const bool aside = (size_t)at >= own;
+        step("Saving for later loads", at++, (LONG)order.size());
+        std::wstring variant, source = source_of(file, aside ? unworn : redirects, variant);
         if (source.empty())
             continue;
         try {
@@ -653,12 +738,14 @@ static void run_pass(std::set<std::wstring> inUse) {
             uint64_t size = 0;
             if (!f.ok() || !read_table(f, entries, size))
                 continue;
-            std::map<size_t, TexturePaint> plan = plan_of(file, entries, all);
+            std::map<size_t, TexturePaint> plan = plan_of(file, entries, aside ? hair : all);
             if (plan.empty())
                 continue;
+            for (const auto &p : plan) // a borrowed set's other wearers may read it with these colors on
+                everPainted.insert(lower(entries[p.first].path));
             std::string identity = std::string(kRecolorVersion) + file_identity(source);
             std::wstring target = cache_folder() + L"\\" + wide(cache_name(file, identity, plan));
-            if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            if (cache_ready(target)) {
                 touch(target);
             } else {
                 std::string why;
@@ -670,25 +757,39 @@ static void run_pass(std::set<std::wstring> inUse) {
                 }
                 made++;
             }
-            next[file] = Served{target, variant};
+            (aside ? nextHair : next)[file] = Served{target, variant};
             inUse.insert(target);
         } catch (const std::exception &e) { // bad_alloc in a 32-bit game: skip this archive, keep the game running
             failed++;
             log_line(("Parts: " + file + ": " + e.what()).c_str());
         }
     }
-    locked([&] { return served.swap(next), 0; });
+    const unsigned count = (unsigned)(next.size() + nextHair.size());
+    locked([&] { return served.swap(next), servedHair.swap(nextHair), 0; });
+    if (reload)
+        figure_viewer_files_ready();
     char line[128];
-    snprintf(line, sizeof line, "%u archives recolored (%u new)%s", (unsigned)next.size(), made, failed ? ", some failed: see the log" : "");
+    snprintf(line, sizeof line, "%u archives recolored (%u new)%s", count, made, failed ? ", some failed: see the log" : "");
     set_status(line);
+}
+// The cache tidied after a pass, `inUse` being its files; true: once more in two minutes (evict).
+static bool tidy_cache(std::set<std::wstring> inUse) {
     for (const auto &c : live_worn()) // what the loaded models came from: another body shape is told apart by it
-        for (const std::string &file : {body_archive(c.first, c.second), head_archive(c.first, c.second)})
-            if (std::wstring was; archive_loaded_from(lower(file), was) && !was.empty())
+        for (const CostumeArchive &a : costume_archives(c.first, c.second))
+            if (std::wstring was; archive_loaded_from(a.file, was) && !was.empty())
                 inUse.insert(was);
-    evict(inUse, InterlockedExchange(&clearCache, 0) ? kCacheClearAll : locked([&] { return limitBytes; }));
+    std::set<std::string> shuffled; // each mod drawn has files of its own: they are no older versions
+    for (const auto &m : mod_choices())
+        if (m.second == kModShuffle)
+            for (const CostumeArchive &a : costume_archives(m.first >> 8, (uint8_t)(m.first & 0xff)))
+                shuffled.insert(lower(a.file.substr(0, a.file.find('.'))));
+    static bool clearing; // until nothing was left out for being just used: those files go in the pass two minutes later
+    clearing = InterlockedExchange(&clearCache, 0) || clearing;
+    const bool again = evict(inUse, clearing ? kCacheClearAll : locked([&] { return limitBytes; }), shuffled);
+    clearing = clearing && again;
+    return again;
 }
 // ---- Live: the look of the textures the players wear now, put into the loaded textures (live.cpp) ----
-static std::set<std::string> everPainted;   // worker: lower-case paths painted live this session
 static std::string blinkCostume, blinkPath; // partsLock: a Tint list choice to blink
 // A texture's file from the costume's archive as the game loads it (the mod's or the game's), painted as `paint` says.
 // `keep`: through the cache of painted textures (not a blink's: its key does not name its lit color).
@@ -708,7 +809,7 @@ static const Wish *wish_of(const std::vector<Wish> &all, int character, uint8_t 
 }
 // Whether the costume's part data or tints name a texture (it can then be painted).
 static bool paintable(const Wish *w, const std::string &worn) {
-    if (!w)
+    if (!w || !w->paints)
         return false;
     const std::string path = outfit::texture_origin(worn);
     if (w->tints.count(lower(path)) || w->repaints.count(lower(path)))
@@ -764,15 +865,27 @@ static bool mod_textures(const std::wstring &was, const std::wstring &now, std::
         *moved = shaped;
     return ok;
 }
+static std::set<std::pair<int, uint8_t>> bodyWaits; // worker: the worn costumes whose body only shows at the next load
 static void live_models(const std::vector<Wish> &all, const std::vector<std::pair<int, uint8_t>> &shown);
 // Sends every texture of a worn costume whose wanted look is not the one its loaded object shows (live_send).
 static void live_pass(const std::vector<Wish> &all) {
     std::vector<std::pair<int, uint8_t>> shown = live_worn();
     if (!live_ready() || shown.empty())
         return;
-    live_models(all, shown); // before the painting, which takes longer
+    // The chapter's own costume beside another of hers gives a cutscene only its hair, in the chosen one's color; alone it is
+    // still what she wears, until the game loads the chosen one.
+    std::set<std::pair<int, uint8_t>> aside;
+    for (const auto &c : shown)
+        if (unworn_in_campaign(c.first, c.second) && std::any_of(shown.begin(), shown.end(), [&](const auto &o) { return o.first == c.first && o.second != c.second; }))
+            aside.insert(c);
+    const auto worn = std::stable_partition(shown.begin(), shown.end(), [&](const auto &c) { return !aside.count(c); }); // what both load is the worn one's
+    live_models(all, {shown.begin(), worn}); // before the painting, which takes longer
+    auto waits = [&](const std::pair<int, uint8_t> &c) { // the next outfit's hair does not go with the clothes still worn, in a cutscene either
+        return std::any_of(bodyWaits.begin(), bodyWaits.end(), [&](const auto &b) { return b == c || (b.first == c.first && aside.count(c)); });
+    };
+    const std::vector<Wish> hair = cutscene_hair();
     std::map<std::string, std::string> looks = live_shown();
-    std::map<std::string, std::wstring> redirects = mod_redirects();
+    std::map<std::string, std::wstring> redirects = mod_redirects(), wear = wear_files();
     std::set<std::string> seen;
     std::map<int, std::string> chosen = mod_choices();
     struct Todo {
@@ -784,8 +897,11 @@ static void live_pass(const std::vector<Wish> &all) {
     std::vector<Todo> todo; // found first, painted after: the panel shows how far
     for (size_t si = 0; si < shown.size(); si++)
         for (const CostumeArchive &a : costume_archives(shown[si].first, shown[si].second)) {
+            if (waits(shown[si]))
+                break;
             auto pick = chosen.find(shown[si].first << 8 | shown[si].second);
-            std::wstring variant, source = source_of(a.file, redirects, variant), was, gameFile;
+            const bool unworn = aside.count(shown[si]) > 0;
+            std::wstring variant, source = source_of(a.file, unworn ? wear : redirects, variant), was;
             // another mod (or the game's own) chosen since the game read the archive: its textures go in at once when
             // nothing else differs; otherwise (or while shuffling: the files are the next draw's) it waits for a load
             std::set<std::string> swapped;
@@ -800,7 +916,7 @@ static void live_pass(const std::vector<Wish> &all) {
             uint64_t size;
             if (!f.ok() || !read_table(f, entries, size))
                 continue;
-            const Wish *w = wish_of(all, shown[si].first, shown[si].second);
+            const Wish *w = wish_of(unworn ? hair : all, shown[si].first, shown[si].second);
             for (const ArcEntry &e : entries) {
                 std::string key = lower(e.path);
                 if (e.type != kTexType || !seen.insert(key).second || live_painter(a.file, e.path, shown) != si)
@@ -836,34 +952,39 @@ static void live_pass(const std::vector<Wish> &all) {
         log_line(line);
     }
 }
-// Sends each worn costume's body and head model whose hidden parts or shape are not the ones its loaded model shows: the
-// model of the file the game would read now, with the wish's hidden maps drawn empty. Only where the game read that file,
+// Sends each worn costume's body, head and hand models whose hidden or moved parts or shape are not the ones its loaded model shows: the
+// model of the file the game would read now, with the wish's hidden maps drawn empty and its moved ones moved. Only where the game read that file,
 // or one that differs in textures and vertex positions alone (another body shape; the head is tucked under the body, so
 // it can move too). Another outfit or mod since: the next load.
 static std::set<std::string> everHidden; // worker: lower-case model paths sent changed this session
 static std::set<std::string> everShaped; // and with moved vertices
-static bool bodyWaits = false;           // worker: a worn body only shows at the next load
 static void live_models(const std::vector<Wish> &all, const std::vector<std::pair<int, uint8_t>> &shown) {
     std::map<std::string, std::string> put = live_models_shown();
     std::map<std::string, std::wstring> redirects = mod_redirects();
     std::map<int, std::string> chosen = mod_choices();
-    bodyWaits = false;
-    std::vector<std::pair<std::pair<int, uint8_t>, bool>> archives; // costume, its head's
+    bodyWaits.clear();
+    std::vector<std::pair<std::pair<int, uint8_t>, std::string>> archives; // costume, one of its archives, the body's first
     for (const auto &c : shown)
-        archives.push_back({c, false}), archives.push_back({c, true});
+        for (const std::string &file : model_archives(c.first, c.second))
+            archives.push_back({c, file});
     for (const auto &a : archives) {
         const auto &c = a.first;
+        const std::string &file = a.second;
+        const bool body = file == body_archive(c.first, c.second);
+        if (!body && bodyWaits.count(c))
+            continue; // the new clothes come with the next load, and what they hide on the head and the hands with them
         const Wish *w = wish_of(all, c.first, c.second);
-        std::set<std::string> maps = !a.second && w && w->defs && w->skin ? hidden_maps(*w->defs, w->states) : std::set<std::string>(), moved, other;
-        std::string file = lower(a.second ? head_archive(c.first, c.second) : body_archive(c.first, c.second)), hidden;
-        for (const std::string &m : maps)
-            hidden += (hidden.empty() ? "" : ":") + m;
+        const outfit::Hidden maps = w && w->defs && w->skin ? hidden_of(*w, file == head_archive(c.first, c.second)) : outfit::Hidden();
+        std::set<std::string> moved, other;
+        const outfit::Places places = body && w && w->defs && w->skin ? w->places : outfit::Places();
+        const std::string hidden = hidden_key(maps) + (places.empty() ? "" : "|") + places_key(places);
+        const bool edits = !maps.empty() || !places.empty();
         std::wstring variant, source = source_of(file, redirects, variant), was;
         if (archive_loaded_from(file, was)) {
             was = was.empty() ? source_of(file, {}, variant) : was;
             auto pick = chosen.find(c.first << 8 | c.second); // while shuffling the file is the next draw's
             if (was != source && ((pick != chosen.end() && pick->second == kModShuffle) || !mod_textures(was, source, other, &moved))) {
-                bodyWaits = true;
+                bodyWaits.insert(c);
                 continue;
             }
         }
@@ -883,19 +1004,20 @@ static void live_models(const std::vector<Wish> &all, const std::vector<std::pai
             if (!f.read(entries[i].offset, entries[i].packed, packed) || !zlib_inflate(packed.data(), packed.size(), entries[i].size, model))
                 continue;
             for (const ArcEntry &e : entries)
-                if (!maps.empty() && e.type == outfit::kMrlType && lower(e.path) == path && f.read(e.offset, e.packed, packed))
+                if (edits && e.type == outfit::kMrlType && lower(e.path) == path && f.read(e.offset, e.packed, packed))
                     zlib_inflate(packed.data(), packed.size(), e.size, mrl);
-            if (!maps.empty() && mrl.size() <= 0x20) {
+            if (edits && mrl.size() <= 0x20) {
                 setMrl = setMrl ? setMrl : set_mrl(c.first, c.second, entries);
                 mrl = setMrl ? *setMrl : std::vector<uint8_t>();
             }
             outfit::Model m;
+            const bool placed = !places.empty() && outfit::place_meshes(model, mrl, places) > 0; // before they are hidden
             if ((!maps.empty() && outfit::hide_meshes(model, mrl, maps) < 0) || !m.parse(model))
                 continue;
             auto indices = std::make_shared<const std::vector<uint8_t>>(m.d.begin() + m.ib, m.d.begin() + m.ib + m.nidx * 2);
             uint32_t bytes = outfit::rd<uint32_t>(m.d, 0x18);
-            std::shared_ptr<const std::vector<uint8_t>> positions; // only when a shape is, or was, put in: hidden parts need none
-            if ((moved.count(path) || everShaped.count(path)) && (size_t)m.vb + bytes <= m.d.size())
+            std::shared_ptr<const std::vector<uint8_t>> positions; // only when a shape or a place is, or was, put in: hidden parts need none
+            if ((moved.count(path) || placed || everShaped.count(path)) && (size_t)m.vb + bytes <= m.d.size())
                 positions = std::make_shared<const std::vector<uint8_t>>(m.d.begin() + m.vb, m.d.begin() + m.vb + bytes), everShaped.insert(path);
             live_submit_model(LiveModelJob{entries[i].path, key, m.nverts, m.nidx, bytes, indices, positions});
             if (!key.empty())
@@ -949,27 +1071,30 @@ static void blink_pass(const std::vector<Wish> &all) {
 
 static DWORD WINAPI worker(void *) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    std::set<std::wstring> inUse; // the last full pass's files
+    bool untidy = false;
     for (;;) {
-        WaitForSingleObject(wake, INFINITE);
+        if (WaitForSingleObject(wake, untidy ? 125000 : INFINITE) == WAIT_TIMEOUT) {
+            untidy = tidy_cache(inUse);
+            continue;
+        }
         Sleep(400); // a burst of changes is composed once
         ResetEvent(wake);
         LONG now = asked;
-        bool reload = figure_viewer_take_reload(), shape = InterlockedExchange(&shapeChanged, 0) != 0;
         bool full = InterlockedExchange(&fullPass, 0) != 0; // not for a blink or a load: the archives are as they were
-        std::set<std::wstring> inUse;
+        bool reload = full && figure_viewer_take_reload(), shape = InterlockedExchange(&shapeChanged, 0) != 0;
         try {
             if (full)
-                step("Preparing", 0, 0), outfit_pass(inUse); // first: a new body shape shows from its composed file
+                inUse.clear(), step("Preparing", 0, 0), outfit_pass(inUse); // first: a new body shape shows from its composed file
             std::vector<Wish> all = wishes();
             blink_pass(all);
-            live_pass(all); // first: the change shows at once; the archives below keep it for the next load
+            if (!reload || figure_open() < 0) // else the new look (another mod's stockings) would go on the model about to be replaced
+                live_pass(all); // first: the change shows at once; the archives below keep it for the next load
         } catch (const std::exception &e) {
             log_line((std::string("Live: ") + e.what()).c_str());
         }
         if (full)
-            run_pass(inUse);
-        if (reload || (shape && bodyWaits && figure_open() >= 0))
-            figure_viewer_files_ready();
+            run_pass(inUse, reload || (shape && !bodyWaits.empty() && figure_open() >= 0)), untidy = tidy_cache(inUse);
         InterlockedExchange(&handled, now);
     }
 }

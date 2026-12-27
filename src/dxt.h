@@ -4,6 +4,8 @@
 // recolored texel by texel and encoded again. A tint multiplies a block's endpoints. Each mip level is done from its
 // own blocks, and a label mask is sampled by UV, so one mask serves every size of the texture.
 #pragma once
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -159,8 +161,48 @@ inline void dxt1_block(const uint8_t *rgb, uint8_t out[8]) {
             bits |= (uint32_t)best << (p * 2);
         }
     } // equal endpoints: index 0 everywhere is that color
-    out[0] = (uint8_t)c0, out[1] = (uint8_t)(c0 >> 8), out[2] = (uint8_t)c1, out[3] = (uint8_t)(c1 >> 8);
-    memcpy(out + 4, &bits, 4);
+    float ends[2][3];
+    from565(c0, ends[0]), from565(c1, ends[1]);
+    static const uint8_t kOwn[4] = {3, 0, 2, 1}; // an index's share of c0, in thirds
+    auto error_of = [&](const float e[2][3], uint32_t indices) {
+        float sum = 0;
+        for (int p = 0; p < 16; p++)
+            for (int i = 0; i < 3; i++) {
+                float w = kOwn[indices >> p * 2 & 3] / 3.0f, d = e[0][i] * w + e[1][i] * (1 - w) - rgb[p * 3 + i];
+                sum += d * d;
+            }
+        return sum;
+    };
+    // A dark even block lies between two of the format's steps (8 of 255): rounded to one of them, a slow change of
+    // shade showed as stains. So the ends are tried on both sides of the best ones, for these indices and for the
+    // mix of the two alone, whose thirds are finer steps.
+    float best = error_of(ends, bits);
+    for (uint32_t indices : {bits, 0xaaaaaaaau}) {
+        float tried[2][3];
+        for (int i = 0; i < 3; i++) {
+            float A = 0, B = 0, C = 0, ra = 0, rb = 0;
+            for (int p = 0; p < 16; p++) {
+                float w = kOwn[indices >> p * 2 & 3] / 3.0f, v = rgb[p * 3 + i];
+                A += w * w, B += w * (1 - w), C += (1 - w) * (1 - w), ra += w * v, rb += (1 - w) * v;
+            }
+            float det = A * C - B * B, at[2] = {(ra + rb) / 16, (ra + rb) / 16}; // one index everywhere: the mean at both
+            if (det > 1e-3f)
+                at[0] = (ra * C - rb * B) / det, at[1] = (A * rb - B * ra) / det;
+            const float steps = i == 1 ? 63 : 31;
+            float least = 1e30f;
+            for (int k = 0; k < 4; k++) {
+                float a = std::clamp(std::floor(at[0] * steps / 255) + (k & 1), 0.0f, steps) * 255 / steps;
+                float b = std::clamp(std::floor(at[1] * steps / 255) + (k >> 1), 0.0f, steps) * 255 / steps;
+                float e = A * a * a + 2 * B * a * b + C * b * b - 2 * (ra * a + rb * b);
+                if (e < least)
+                    least = e, tried[0][i] = a, tried[1][i] = b;
+            }
+        }
+        float e = error_of(tried, indices);
+        if (e < best)
+            best = e, bits = indices, memcpy(ends, tried, sizeof ends);
+    }
+    finish_block(out, true, false, ends[0], ends[1], bits);
 }
 
 // ---- Label masks ----

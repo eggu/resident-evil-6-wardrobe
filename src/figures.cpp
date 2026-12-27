@@ -75,12 +75,15 @@ int figure_choice(int figure, int character) {
             return kCharacterInfo[character].costumes[i].id;
     return -1;
 }
+static volatile LONG reloadWanted = 0, reloadAt = 0; // GetTickCount() | 1 when armed, else 0
+static int viewer_figure();
 void set_figure_choice(int figure, int character, int costume) {
     const CostumeInfo *info = costume < 0 ? nullptr : find_costume(character, (uint8_t)costume);
     std::string v = info ? info->suffix : "";
     ini_put("Figures", figure_key(figure, character), info ? &v : nullptr);
     save_settings();
-    figure_viewer_reload();
+    if (viewer_figure() == figure)
+        InterlockedExchange(&reloadWanted, 1);
     parts_changed();
 }
 std::wstring figure_serve(const std::string &file) {
@@ -283,7 +286,7 @@ bool figure_can_wear(int figure, int character, int costume, std::string &why) {
     return why = "not a figure of that character", false;
 }
 static bool compose(const FigurePlan &p, const std::wstring &target, std::string &why) {
-    File in(open_unhooked(p.figPath, false));
+    File in(open_unhooked(p.figPath, false), p.figPath);
     std::vector<outfit::PlanEntry> plan;
     for (size_t k = 0; k < p.entries.size(); k++)
         plan.push_back(p.entries[k].type == figures::kSdlType ? outfit::PlanEntry{-1, 0, p.entries[k], p.sdl} : outfit::PlanEntry{0, k, p.entries[k], {}});
@@ -296,19 +299,13 @@ static bool compose(const FigurePlan &p, const std::wstring &target, std::string
     }
     outfit::Sources src;
     src.tables = {&p.entries};
-    std::wstring tmp = target + L".tmp";
-    bool okay;
-    {
-        File out(open_unhooked(tmp, true));
-        okay = in.ok() && out.ok() &&
-               outfit::write_plan(
-                   plan, src, [&](int, size_t at, size_t n, std::vector<uint8_t> &b) { return in.read(at, n, b); },
-                   [&](const uint8_t *q, size_t n) { return out.write(q, n); });
-    }
-    if (!okay || !MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(tmp.c_str());
+    ArcWriter out(target);
+    if (!in.ok() ||
+        !outfit::write_plan(
+            plan, src, [&](int, size_t at, size_t n, std::vector<uint8_t> &b) { return out.copy(in, at, n, b); },
+            [&](const uint8_t *q, size_t n) { return out.write(q, n); }) ||
+        !out.finish())
         return why = "the cache file could not be written (disk full?)", false;
-    }
     return true;
 }
 // A figure's event face (kind 11 rows: data\event\face\plCC00\cs_plCC00 in the shipped costume's accessory head
@@ -366,17 +363,12 @@ static bool write_cache(const std::wstring &target, const std::vector<outfit::Pl
                         const std::vector<const std::vector<ArcEntry> *> &tables, std::string &why) {
     outfit::Sources src;
     src.tables = tables;
-    std::wstring tmp = target + L".tmp";
-    bool okay;
-    {
-        File out(open_unhooked(tmp, true));
-        okay = out.ok() && outfit::write_plan(
-                               plan, src, [&](int from, size_t at, size_t n, std::vector<uint8_t> &b) { return in[(size_t)from]->read(at, n, b); },
-                               [&](const uint8_t *q, size_t n) { return out.write(q, n); });
-    }
-    if (okay && MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING))
+    ArcWriter out(target);
+    if (outfit::write_plan(
+            plan, src, [&](int from, size_t at, size_t n, std::vector<uint8_t> &b) { return out.copy(*in[(size_t)from], at, n, b); },
+            [&](const uint8_t *q, size_t n) { return out.write(q, n); }) &&
+        out.finish())
         return true;
-    DeleteFileW(tmp.c_str());
     return why = "the cache file could not be written (disk full?)", false;
 }
 static bool read_entry(File &in, const ArcEntry &e, std::vector<uint8_t> &data) {
@@ -406,7 +398,7 @@ static std::set<uint32_t> stage_head_materials(File &in, const std::vector<ArcEn
 static bool merge_head(const std::string &file, const std::wstring &modPath, const std::string &key, std::map<std::string, std::wstring> &next,
                        std::set<std::wstring> &inUse, std::string &why) {
     std::wstring path = game_file(file);
-    File base(path.empty() ? INVALID_HANDLE_VALUE : open_unhooked(path, false)), over(open_unhooked(modPath, false));
+    File base(path.empty() ? INVALID_HANDLE_VALUE : open_unhooked(path, false), path), over(open_unhooked(modPath, false), modPath);
     std::vector<ArcEntry> a, b;
     uint64_t size;
     if (!base.ok() || !over.ok() || !read_table(base, a, size) || !read_table(over, b, size))
@@ -420,7 +412,7 @@ static bool merge_head(const std::string &file, const std::wstring &modPath, con
             return why.clear(), false;
     }
     std::wstring target = face_target(file, "mod1|" + file_identity(path) + "|" + file_identity(modPath));
-    if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES)
+    if (cache_ready(target))
         touch(target);
     else if (!write_cache(target, outfit::merge_archives(a, b), {&base, &over}, {&a, &b}, why))
         return false;
@@ -459,7 +451,7 @@ static std::set<uint32_t> stage_head_skin(File &in, const std::vector<ArcEntry> 
 static bool tuck_face(const std::string &file, const std::string &bodyFile, const std::string &key, std::map<std::string, std::wstring> &next,
                       std::set<std::wstring> &inUse, std::string &why) {
     std::wstring path = game_file(file);
-    File in(path.empty() ? INVALID_HANDLE_VALUE : open_unhooked(path, false));
+    File in(path.empty() ? INVALID_HANDLE_VALUE : open_unhooked(path, false), path);
     std::vector<ArcEntry> entries;
     uint64_t size;
     if (!in.ok() || !read_table(in, entries, size))
@@ -486,9 +478,10 @@ static bool tuck_face(const std::string &file, const std::string &bodyFile, cons
             return why.clear(), false; // a checked pair whose head stays as it is
         below = mod.empty() && outfit_chest(worn.character, (uint8_t)worn.costume, donor, donorCostume) > 0 ? 0 : cut >= 0 ? cut : below; // the receiver's own neck is above a graft's cut: the face fits it
     }
-    std::string name = "face6|" + file_identity(path) + "|" + bodyId + "|" + std::to_string(below);
+    const bool man = worn.character >= 0 && worn.costume >= 0 && outfit_on_man(worn.character, (uint8_t)worn.costume);
+    std::string name = "face7|" + file_identity(path) + "|" + bodyId + "|" + std::to_string(below) + (man ? "|m1" : "");
     std::wstring target = face_target(file, name);
-    if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    if (cache_ready(target)) {
         touch(target);
         return next[key] = target, inUse.insert(target), true;
     }
@@ -503,12 +496,12 @@ static bool tuck_face(const std::string &file, const std::string &bodyFile, cons
         outfit::Model face;
         if (!read_entry(in, e, data) || !face.parse(data))
             return why = "the face in " + file + " cannot be read", false;
-        std::set<uint32_t> skin = accessory ? std::set<uint32_t>() : stage_head_skin(in, entries);
-        for (uint32_t m = 0; accessory && m < face.materials; m++)
-            skin.insert(m); // an event face is skin only
+        std::set<uint32_t> skin = accessory || man ? std::set<uint32_t>() : stage_head_skin(in, entries);
+        for (uint32_t m = 0; (accessory || man) && m < face.materials; m++)
+            skin.insert(m); // an event face is skin only, and a man's necklace goes under too
         if (skin.empty())
             return why = "the head in " + file + " has no skin material", false;
-        if (outfit::seat_head(data, skin, body, haveMrl ? &mrl : nullptr, below) < 0)
+        if (outfit::seat_head(data, skin, body, haveMrl ? &mrl : nullptr, below, man ? outfit::kMansNeck : outfit::Neck()) < 0)
             return why = "the face in " + file + " left its model box", false;
         plan.push_back(outfit::PlanEntry{-1, 0, e, data});
     }
@@ -554,7 +547,7 @@ void figure_pass(std::set<std::wstring> &inUse) {
             snprintf(file, sizeof file, "fig%02d.arc", fig.first);
             snprintf(hex, sizeof hex, "fig%02d.fig.%08x.arc", fig.first, h);
             std::wstring target = cache_folder() + L"\\" + wide(hex);
-            if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES)
+            if (cache_ready(target))
                 touch(target);
             else if (!compose(p, target, why)) {
                 failed++, log_line(("Figures: " + name + ": " + why).c_str());
@@ -640,7 +633,6 @@ void figure_pass(std::set<std::wstring> &inUse) {
 // viewer loads +0x240 (state 0x1e). Soon after the worker has made the files, the switch is made to the same figure.
 // Only the call at 0x9fb3d0's viewing state calls Wardrobe instead (the game's functions stay as they are: other mods
 // such as FusionFix find them by their bytes).
-static volatile LONG reloadWanted = 0, reloadAt = 0; // GetTickCount() | 1 when armed, else 0
 static const DWORD kReloadWindow = 3000;
 static volatile DWORD figureLoadAt = 0;
 static volatile LONG reloadStarted = 0, loadIsReload = 0; // the viewer's next load, its last one: Wardrobe's own
@@ -656,16 +648,26 @@ int figure_open() {
 }
 // Auto-rotate off ([Panel] FigureAutoRotate=0): the viewer spins the figure (+0x278 += 0.3 at 0x9f8559) once its idle
 // timer +0x294 (seconds, set to 10 at 0x9f8541 when the player turns it, counted down at 0x9f717f) runs out; the timer
-// is kept full instead of changing the game's code (UI Speed Tweaks finds the spin by its bytes).
+// is kept full instead of changing the game's code (UI Speed Tweaks finds the spin by its bytes). FigureRotateSpeed
+// (times the game's) and FigureRotateDelay (seconds) are made on the same two numbers (figures.h spin_frame).
 bool figure_auto_rotate() { return ini_get("Panel", "FigureAutoRotate") != "0"; }
 void set_figure_auto_rotate(bool on) {
     std::string off = "0";
     ini_put("Panel", "FigureAutoRotate", on ? nullptr : &off);
 }
+float figure_rotate_speed() { return figures::setting(ini_get("Panel", "FigureRotateSpeed"), figures::kSpeedMin, figures::kSpeedMax, 1); }
+float figure_rotate_delay() { return figures::setting(ini_get("Panel", "FigureRotateDelay"), 0, figures::kDelayMax, figures::kGameDelay); }
+void set_figure_rotate(float speed, float delay) {
+    char a[16], b[16];
+    snprintf(a, sizeof a, "%.2f", speed), snprintf(b, sizeof b, "%.0f", delay);
+    const std::string s = a, d = b;
+    ini_put("Panel", "FigureRotateSpeed", s == "1.00" ? nullptr : &s); // the game's own: no row
+    ini_put("Panel", "FigureRotateDelay", d == "10" ? nullptr : &d);
+}
 static bool THISCALL viewer_switch(BYTE *self) { // this: the viewer
     viewer = self, viewerSeen = GetTickCount();
-    if (!figure_auto_rotate())
-        *(float *)(self + 0x294) = 10.0f;
+    static figures::Spin spin;
+    figures::spin_frame(spin, *(float *)(self + 0x278), *(float *)(self + 0x294), figure_auto_rotate(), figure_rotate_speed(), figure_rotate_delay());
     if (!take(reloadAt))
         return ((bool(THISCALL *)(BYTE *))exe.switchFigure)(self);
     ((void(THISCALL *)(BYTE *))exe.letObjectsGo)(self); // as 0x9f6ff6..0x9f7015 do, the figure number kept
@@ -688,7 +690,26 @@ bool figure_viewer_active() {
     return (figureLoadAt && now - figureLoadAt < 10000) || (viewer && now - viewerSeen < 2000);
 }
 bool figure_reloaded() { return loadIsReload && figure_viewer_active(); }
-void figure_viewer_reload() { InterlockedExchange(&reloadWanted, 1); }
+// The figure the viewer shows or is loading, or -1.
+static int viewer_figure() {
+    BYTE *v = viewer;
+    return v && figure_viewer_active() && readable(v + 0x240, 4) ? *(int *)(v + 0x240) : -1;
+}
+std::vector<std::pair<int, uint8_t>> figure_open_worn() {
+    std::vector<std::pair<int, uint8_t>> out;
+    const int open = viewer_figure();
+    for (const auto &v : open < 0 ? std::vector<std::array<int, 3>>() : figure_players())
+        if (v[0] == open) {
+            const int choice = figure_choice(open, v[1]);
+            out.emplace_back(v[1], (uint8_t)(choice < 0 ? v[2] : choice));
+        }
+    return out;
+}
+void figure_viewer_reload(int character, uint8_t costume) {
+    const auto worn = figure_open_worn();
+    if (std::find(worn.begin(), worn.end(), std::make_pair(character, costume)) != worn.end())
+        InterlockedExchange(&reloadWanted, 1);
+}
 bool figure_viewer_take_reload() { return InterlockedExchange(&reloadWanted, 0) != 0; }
 void figure_viewer_files_ready() { InterlockedExchange(&reloadAt, (LONG)(GetTickCount() | 1)); }
 // A call rel32 at `site` to `from` made to call `to`; false when the site is not that call.

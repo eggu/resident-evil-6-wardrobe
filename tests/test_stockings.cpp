@@ -184,16 +184,16 @@ int main() {
         assert(stocking_texel(pulled, 0.5f, 85, 8.4f, c) < stocking_texel(even, 0.5f, 85, 8.4f, c));
         assert(stocking_texel(pulled, 0.5f, 26, 3.6f, c) > stocking_texel(even, 0.5f, 26, 3.6f, c));
         // a body stocking goes on above, stretched too: the same density where they meet, the waist denser than the hips
-        // and the bust, an arm's from the shoulder's down to a little over the denier set at the wrist
+        // and the bust, the arms as the shoulders all along
         pulled.look.body = 1, even.look.body = 1;
         pulled.look.stretch = 0.7f; // a body's job holds its own stretch already
         auto torso = [&](const StockingJob &j, float y) { return stocking_texel(j, 0.5f, y, 11, c, nullptr, nullptr, nullptr, 1, torso_ring(j.torso.data(), y)); };
-        auto arm = [&](const StockingJob &j, float along) { return stocking_texel(j, 0.5f, 120, 3, c, nullptr, nullptr, nullptr, 0, arm_ring(j.torso.data(), along, 48)); };
+        auto arm = [&](const StockingJob &j) { return stocking_texel(j, 0.5f, 120, 3, c, nullptr, nullptr, nullptr, 0, arm_ring(j.torso.data())); };
         StockingJob whole = pulled; // the legs'
         whole.look.stretch = 1;
         assert(std::fabs(stocking_texel(whole, 0.5f, 100, 8.4f, c) - torso(pulled, 100)) < 1e-4f);
         assert(torso(pulled, 100) < torso(pulled, 112) && torso(pulled, 130) < torso(pulled, 112) && torso(pulled, 112) < torso(even, 112));
-        assert(std::fabs(arm(pulled, 0) - torso(pulled, 140)) < 1e-4f && arm(pulled, 0) < arm(pulled, 24) && arm(pulled, 24) < arm(even, 24) && arm(pulled, 48) > arm(even, 48));
+        assert(std::fabs(arm(pulled) - torso(pulled, 140)) < 1e-4f && arm(pulled) < arm(even));
         StockingJob less = even; // the torso takes 0.7 of the legs' stretch
         less.look.denier = pulled.look.denier * std::pow(kRestR / kRingR[kLegRings - 1], kPull * 0.7f);
         assert(std::fabs(torso(pulled, 100) - torso(less, 100)) < 1e-4f && torso(pulled, 100) > stocking_texel(whole, 0.5f, 90, 8.9f, c));
@@ -211,7 +211,7 @@ int main() {
             mine.bodyLook.stretch = 2.5f;
             assert(!stocking_parse(stocking_format(mine), back));
         }
-        assert(torso(even, 112) == torso(even, 130) && torso(even, 112) == arm(even, 24));
+        assert(torso(even, 112) == torso(even, 130) && torso(even, 112) == arm(even));
         pulled.look.stretch = 1;
         // a body of the same cloth in a denier of its own: the legs reach that one by the waist, and only there
         StockingJob own = pulled, thin = even;
@@ -220,6 +220,24 @@ int main() {
         assert(stocking_texel(own, 0.5f, 85, 8.4f, c) == stocking_texel(pulled, 0.5f, 85, 8.4f, c));
         own.look.bodyLook.pattern = "mesh"; // another cloth: its own business
         assert(stocking_texel(own, 0.5f, 100, 8.4f, c) == stocking_texel(pulled, 0.5f, 100, 8.4f, c));
+    }
+
+    { // a dark cloth getting slowly sheerer: no steps of 8 in its reds and blues, which show as stains
+        float worst = 0;
+        for (int step = 0; step <= 240; step++) {
+            uint8_t rgb[48], block[8];
+            float want[3] = {12 + step * 0.10f, 11 + step * 0.06f, 11 + step * 0.05f}, got[3] = {0, 0, 0}, mean[3] = {0, 0, 0};
+            for (int p = 0; p < 48; p++)
+                rgb[p] = (uint8_t)(want[p % 3] + 0.5f), mean[p % 3] += rgb[p] / 16.0f;
+            dxt1_block(rgb, block);
+            Palette q = palette_of(block, true);
+            for (int p = 0; p < 16; p++)
+                for (int k = 0; k < 3; k++)
+                    got[k] += q.color[q.bits >> p * 2 & 3][k] / 16;
+            for (int k = 0; k < 3; k++)
+                worst = std::max(worst, std::fabs(got[k] - mean[k]));
+        }
+        assert(worst < 1.5f);
     }
 
     // jobs: a missing name fails, a plain look needs nothing

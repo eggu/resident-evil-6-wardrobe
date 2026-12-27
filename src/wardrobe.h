@@ -21,6 +21,10 @@ extern const char *const kVersion;
 void log_line(const char *line);
 bool readable(const void *p, size_t n);
 const char *panel_key_name();
+const char *figure_key_name(int step); // [Keys] PreviousModKey (-1), NextModKey (1), or "off"
+void step_figure_mod(int step);        // panel.cpp: the open figure's costume takes the mod before (-1) or after (1)
+bool note_showing();                   // its name, on screen for a moment with the panel closed too
+void draw_note();
 bool korean_font_ready();          // main.cpp: Hangul merged into the panel font (the Korean panel needs it)
 bool tone_enabled();               // [Cutscene] ToneFallback, Settings tab
 void set_tone_enabled(bool on);
@@ -70,6 +74,7 @@ std::string fallback_tone_status();
 // ---- mods.cpp ----
 void scan_mods();                 // reads Wardrobe\_mods again and rebuilds the redirects
 std::vector<Variant> mod_variants();
+uint8_t worn_in_campaign(int character); // game.cpp: the choice, else the stage's costume; kGameDefault: not in a campaign, or not known yet
 bool unworn_in_campaign(int character, int costume); // game.cpp: the stage's costume, loaded for cutscene faces only
 void rebuild_redirects();         // after the selection changed
 bool install_file_hooks();
@@ -95,6 +100,7 @@ void parts_start();   // reads the part data, then the compose worker composes f
 void parts_changed(); // a part, tint or mod selection changed: compose again
 void parts_clear_cache(); // Settings tab: the next pass deletes every cache file not in use
 std::wstring parts_serve(const std::string &file, const std::wstring &variant); // composed copy to serve, or empty
+std::wstring hair_serve(const std::string &file, const std::wstring &variant);  // the same of a set nobody wears: the worn costume's hair color alone
 const std::vector<PartDef> *part_defs(int character, uint8_t costume);           // null: no part data
 bool mod_brings_parts(int character, uint8_t costume); // the worn mod has a parts.ini of its own beside its archive
 std::vector<PartState> part_states(int character, uint8_t costume);              // from the INI rows
@@ -102,11 +108,13 @@ std::vector<std::string> costume_textures(int character, uint8_t costume);      
 void set_cache_limit_mb(int mb);
 int cache_limit_mb();
 int cache_used_mb(); // Wardrobe\_cache as the last pass left it; -1: no pass yet
+int cache_chosen_mb(); // of it, the files the choices need (every costume, worn or not): never deleted
 std::string parts_status();
 bool parts_progress(const char *&step, float &fraction); // a change being made: its step and how far (0..1)
 
 void parts_blink(int character, uint8_t costume, const std::string &path); // a Tint list choice blinks
 const StockingData *stocking_data(int character, uint8_t costume); // the worn body's (an outfit's donor); null: none (Wardrobe\_parts)
+bool stockings_left_out(); // the NoStockings file is installed: no costume has stocking data
 StockingLook stocking_look(int character, uint8_t costume);        // from [Stockings]
 void set_stocking_look(int character, uint8_t costume, const StockingLook &look); // then save_settings, parts_changed
 std::vector<std::string> stocking_library(int kind); // 0 materials, 1 patterns, 2 thigh-high cuts, 3 tights cuts (Wardrobe\_stockings_lib)
@@ -119,7 +127,7 @@ bool stockings_debug(); // Developer tab: the legs' coordinates as stripes in pl
 void set_stockings_debug(bool on);
 
 // ---- outfit.cpp: another costume's body worn by a costume ([Outfit] rows, outfit.h) ----
-std::vector<std::pair<int, uint8_t>> outfit_donors(int character, uint8_t costume); // the checked pairs (outfit.h)
+std::vector<std::pair<int, uint8_t>> outfit_donors(int character, uint8_t costume); // the character's other costumes and the checked pairs (outfit.h)
 // false: its own body; `mod`: the donor's costume mod, empty for the game's
 bool outfit_choice(int character, uint8_t costume, int &donor, uint8_t &donorCostume, std::string *mod = nullptr);
 bool outfit_from_mod(int character, uint8_t costume); // no part data fits a mod's body but its own
@@ -133,6 +141,7 @@ struct ModDonor {
 };
 std::vector<ModDonor> outfit_mod_donors(int character, uint8_t costume); // mods of other costumes it can wear
 float outfit_worn_cut(int character, uint8_t costume, int donor, uint8_t donorCostume, const std::string &mod); // < 0: no neck graft
+bool outfit_on_man(int character, uint8_t costume); // whether a man wears a mod made on a man's body (modinfo.ini Body=Jake)
 void set_outfit_choice(int character, uint8_t costume, int donor, uint8_t donorCostume, const std::string &mod = ""); // donor < 0: none
 void outfit_pass(std::set<std::wstring> &inUse); // parts worker: compose and publish the chosen pairs
 std::wstring outfit_serve(const std::string &file, const std::wstring &modFile); // composed archive to serve, or empty; `modFile`: the mod's now
@@ -140,6 +149,11 @@ std::map<std::string, std::wstring> outfit_files(); // lower-case body archive -
 namespace figure { struct Figure; }
 namespace briefs { struct Look; struct Steps; }
 figure::Figure figure_choice(int character, uint8_t costume); // the outfit's bust, waist and hips ([Figure], figure.h)
+// The shape while none is set: the worn mod's (modinfo.ini Figure=), else plain. `key`: the [Figure] row of one that is
+// set, the mod's own row for a mod that brings a shape, so other clothes on the costume keep theirs.
+figure::Figure figure_default(int character, uint8_t costume, std::string *key = nullptr);
+std::string outfit_hair(int character, uint8_t costume); // the hair color the worn mod brings, as a row of the Hair part, or empty
+void put_figure_choice(int character, uint8_t costume, const figure::Figure &f); // into the INI, unsaved
 void set_figure_choice(int character, uint8_t costume, const figure::Figure &f);
 briefs::Look briefs_choice(int character, uint8_t costume); // the worn mod's briefs ([Briefs], briefs.h)
 void set_briefs_choice(int character, uint8_t costume, const briefs::Look &l);
@@ -166,13 +180,17 @@ std::wstring stage_head_serve(const std::string &file);   // the chapter's own c
 std::wstring story_face_serve(const std::string &file);   // another costume's event face, cut at the neck, while an outfit is worn
 std::wstring figure_face_serve(const std::string &file); // a dressed figure's accessory head with its face cut at the neck (viewer only)
 std::string figure_status();
-void figure_viewer_reload();       // a change the textures cannot show: the open figure loads again once it is made
+void figure_viewer_reload(int character, uint8_t costume); // a change to this costume the textures cannot show: the open figure, when it wears it, loads again once it is made
+std::vector<std::pair<int, uint8_t>> figure_open_worn();   // the costumes the viewer's figure wears, none without one
 bool figure_viewer_take_reload();  // parts worker, at a pass's start: whether one was asked
 void figure_viewer_files_ready();  // parts worker, after that pass
 void install_figure_viewer_hooks();
 int figure_open(); // the figure the viewer shows now, or -1
 bool figure_auto_rotate(); // the viewer's idle spin ([Panel] FigureAutoRotate, on unless 0)
 void set_figure_auto_rotate(bool on);
+float figure_rotate_speed(); // times the game's own ([Panel] FigureRotateSpeed)
+float figure_rotate_delay(); // seconds after the player turned it ([Panel] FigureRotateDelay)
+void set_figure_rotate(float speed, float delay);
 bool figure_reloaded(); // the figure shown was last loaded by figure_viewer_reload, not opened by the player
 bool figure_viewer_active(); // the viewer loads or shows a figure now (not the campaign)
 void wear_pass(std::set<std::wstring> &inUse);                        // parts worker: compose and publish the choices

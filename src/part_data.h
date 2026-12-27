@@ -6,14 +6,25 @@
 //   Texture=<game path> [<mask file> [<label>]]   one per texture; no mask: the whole texture, else its texels of that
 //                                                 label (1 when not given); the mask is a file beside parts.ini
 //   Group=<part name>                             a member of a group: a section with no Texture lines that sets all
-//                                                 its members at once; a member's own saved state wins over the group's
+//                                                 its members at once; a member's own saved state wins over the group's.
+//                                                 With Hide=1 or Move= of its own it does that too, for the member that has them
 //   Alias=<name>                                  the 0.2.0 Parts tab's name for it (its [Parts] lines move here)
-// The panel's state, [Parts <Character>/<Costume>] <part name> = on|off r,g,b [opacity%].
+//   Hide=1                                        the panel can hide the meshes drawn with its textures
+//   Hide=head                                     the same, for those of the head's archives (a costume's own hat): by itself under an outfit
+//                                                 with something of its own there (Move=), until the part's row says otherwise
+//   Hide=face                                     and what is on the face (glasses, an eye patch): never by itself
+//   Hide=cover                                    and one with no whole hair or face under it: only while the outfit's is seen in its place
+//                                                 (of two parts of one map that can each be hidden, each hides its own label's meshes)
+//   Move=x,y,z                                    and this one move them (a hat): the point they turn and grow round, cm
+//   Fit=<Character[.Costume]> <up,ahead,tilt,size>  where they sit on that wearer (none: where they were made)
+// The panel's state, [Parts <Character>/<Costume>] <part name> = on|off r,g,b [opacity%] [at=up,ahead,tilt,size] [hide].
 #pragma once
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <set>
 #include <string>
 #include <vector>
@@ -22,11 +33,25 @@ struct PartTexture {
     std::string path, mask;
     int label = 1;
 };
+// How far a part that can be moved is off its place: cm up and ahead, degrees tilted back, percent of its size.
+struct PartPlace {
+    float up = 0, ahead = 0, tilt = 0, size = 100;
+    bool none() const { return up == 0 && ahead == 0 && tilt == 0 && size == 100; }
+};
+static const float kPlaceShift = 3, kPlaceTilt = 15, kPlaceSize = 10; // what the panel offers, both ways
+static const float kPlaceFar = 300, kFitShift = 50, kFitSize = 500; // more than these in a parts.ini is a slip: that line is not taken (cm, cm, %)
 struct PartDef {
     std::string name, group, alias;
     std::vector<PartTexture> textures;
     float color[3] = {0.5f, 0.5f, 0.5f};
     bool hideable = false; // Hide=1: the panel can hide the meshes drawn with its textures (Sherry Monitor's top)
+    bool onHead = false;   // Hide=head, face or cover: its meshes are the head archives', not the body's
+    bool stays = false;    // Hide=face: under an outfit's hat too
+    bool covers = false;   // Hide=cover (parts.h hidden_maps)
+    bool away = false;     // hidden until its row says otherwise: an outfit has something in its place (outfit_parts)
+    bool movable = false;  // Move=: and move them
+    float pivot[3] = {0, 0, 0};
+    std::vector<std::pair<std::string, PartPlace>> fits; // Fit=: "Helena" or "Helena.Usa" -> its place on her
 };
 static const char *const kSkinGroup = "skin"; // RE5: the skin parts, shown only while the costume is the game's own
 
@@ -65,6 +90,19 @@ inline bool parse_rgb255(const char *text, float rgb[3]) {
 inline std::string format_rgb255(const float rgb[3]) {
     char text[32];
     snprintf(text, sizeof text, "%d,%d,%d", (int)(rgb[0] * 255 + 0.5f), (int)(rgb[1] * 255 + 0.5f), (int)(rgb[2] * 255 + 0.5f));
+    return text;
+}
+inline bool part_place_parse(const char *text, PartPlace &p) {
+    float v[4];
+    char tail;
+    if (sscanf(text, "%f,%f,%f,%f%c", &v[0], &v[1], &v[2], &v[3], &tail) != 4 || !std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]) || !std::isfinite(v[3]))
+        return false;
+    p.up = v[0], p.ahead = v[1], p.tilt = v[2], p.size = v[3];
+    return true;
+}
+inline std::string part_place_format(const PartPlace &p) {
+    char text[64];
+    snprintf(text, sizeof text, "%g,%g,%g,%g", p.up, p.ahead, p.tilt, p.size);
     return text;
 }
 inline std::vector<PartDef> parts_parse(const std::string &text) {
@@ -110,33 +148,68 @@ inline std::vector<PartDef> parts_parse(const std::string &text) {
         else if (key == "alias")
             out.back().alias = value;
         else if (key == "hide")
-            out.back().hideable = value == "1";
+            out.back().covers = value == "cover", out.back().stays = value == "face", out.back().onHead = value == "head" || out.back().stays || out.back().covers,
+            out.back().hideable = value == "1" || (out.back().onHead && !out.back().covers);
+        else if (key == "move") {
+            float *v = out.back().pivot;
+            char tail;
+            out.back().movable = sscanf(value.c_str(), "%f,%f,%f%c", &v[0], &v[1], &v[2], &tail) == 3 && std::fabs(v[0]) <= kPlaceFar && std::fabs(v[1]) <= kPlaceFar && std::fabs(v[2]) <= kPlaceFar;
+        } else if (key == "fit") {
+            std::vector<std::string> words = split_words(value);
+            PartPlace p;
+            if (words.size() == 2 && words[1].back() == '%')
+                words[1].pop_back();
+            if (words.size() == 2 && part_place_parse(words[1].c_str(), p) && std::fabs(p.up) <= kFitShift && std::fabs(p.ahead) <= kFitShift && std::fabs(p.tilt) <= 180 && p.size > 0 && p.size <= kFitSize)
+                out.back().fits.emplace_back(words[0], p);
+        }
     }
     return out;
 }
 // An outfit's parts (parts.cpp part_defs): the receiver's and the donor's merged by name (their textures together),
 // the donor's masks under `donorMasks` (its folder from the receiver's), each kept when one of its textures is in
 // `worn` (lower-case paths of the archives worn: the receiver's head, the donor's body), then as parts_shown keeps them.
+// What the receiver has on the head goes when the donor brings something for it; the donor's own is not worn at all.
 inline std::vector<PartDef> parts_shown(const std::vector<PartDef> &defs);
-inline bool part_worn(const PartTexture &t, const std::set<std::string> &worn) {
-    std::string low = t.path;
-    for (char &c : low)
+inline std::string part_low(std::string path) {
+    for (char &c : path)
         c = (char)tolower((unsigned char)c);
-    return worn.count(low) > 0;
+    return path;
 }
+inline bool part_worn(const PartTexture &t, const std::set<std::string> &worn) { return worn.count(part_low(t.path)) > 0; }
 inline std::vector<PartDef> outfit_parts(const std::vector<PartDef> &own, const std::vector<PartDef> &donor, const std::string &donorMasks,
                                          const std::set<std::string> &worn) {
     std::vector<PartDef> all;
+    const bool crowned = std::any_of(donor.begin(), donor.end(), [](const PartDef &q) { return q.movable; });
+    auto named = [&](const std::string &name) { return std::any_of(donor.begin(), donor.end(), [&](const PartDef &q) { return q.name == name && !q.onHead; }); };
+    std::set<std::string> hats; // the maps of what the receiver has on the head: her body's meshes of them are not worn
+    for (const PartDef &p : own)
+        for (const PartTexture &t : p.textures)
+            if (p.onHead)
+                hats.insert(part_low(t.path));
     for (int side = 0; side < 2; side++)
         for (PartDef p : side ? donor : own) {
-            if (!side && !p.textures.empty() && std::none_of(p.textures.begin(), p.textures.end(), [&](const PartTexture &t) { return part_worn(t, worn); }))
-                continue; // not worn now: a donor's part of its name starts with its own color
+            if (side && p.onHead)
+                continue;
+            if (!side && p.onHead) {
+                p.hideable = p.hideable || crowned, p.away = crowned && !p.stays;
+                p.name = named(p.name) ? "costume " + p.name : p.name;
+            } else if (!side && !p.textures.empty()) {
+                p.textures.erase(std::remove_if(p.textures.begin(), p.textures.end(), [&](const PartTexture &t) { return hats.count(part_low(t.path)) > 0; }), p.textures.end());
+                if (p.textures.empty())
+                    continue;
+            }
+            auto on = [&](const PartDef &m) { return std::any_of(m.textures.begin(), m.textures.end(), [&](const PartTexture &t) { return part_worn(t, worn); }); };
+            if (!side && !on(p) && std::none_of(own.begin(), own.end(), [&](const PartDef &m) { return p.textures.empty() && m.group == p.name && on(m); }))
+                continue; // not worn now, nor any member of it: a donor's part of its name starts with its own color
             for (PartTexture &t : p.textures)
                 t.mask = side && !t.mask.empty() ? donorMasks + t.mask : t.mask;
             auto same = std::find_if(all.begin(), all.end(), [&](const PartDef &q) { return q.name == p.name; });
             if (same != all.end()) {
                 same->textures.insert(same->textures.end(), p.textures.begin(), p.textures.end());
                 same->hideable = same->hideable || p.hideable;
+                same->group = p.group.empty() ? same->group : p.group;
+                if (p.movable)
+                    same->movable = true, std::copy(p.pivot, p.pivot + 3, same->pivot), same->fits = p.fits;
             }
             else
                 all.push_back(p);
@@ -167,13 +240,54 @@ inline std::vector<PartDef> parts_shown(const std::vector<PartDef> &defs) {
     return out;
 }
 
+// ---- The panel's order ----
+// What kind of thing a part is, told from its name, so that the panel shows the parts of a kind together.
+enum PartKind { kClothes, kHeadwear, kTrims, kMetal, kGear, kShoes, kUnderwear, kBody, kPartKinds };
+static const char *const kPartKindNames[kPartKinds] = {"Clothes", "Headwear", "Trims", "Metal and gems", "Gear", "Shoes and gloves", "Underwear and tights", "Body"};
+inline PartKind part_kind(const std::string &name) {
+    static const struct {
+        const char *start; // of a word of the name; the first word known decides ("jacket body": clothes)
+        PartKind kind;
+    } known[] = {
+        {"hat", kHeadwear}, {"cape", kClothes}, {"cap", kHeadwear}, {"headband", kHeadwear}, {"kasa", kHeadwear}, {"crown", kHeadwear}, {"antler", kHeadwear},
+        {"bun", kHeadwear}, {"ear", kHeadwear}, {"glasses", kHeadwear}, {"sunglasses", kHeadwear},
+        {"jacket", kClothes}, {"bodysuit", kClothes}, {"dress", kClothes}, {"armor", kGear},
+        {"trim", kTrims}, {"edge", kTrims}, {"cord", kTrims}, {"lace", kTrims}, {"cross", kTrims}, {"flower", kTrims}, {"feather", kTrims}, {"rose", kTrims}, {"white", kTrims},
+        {"logo", kTrims}, {"emblem", kTrims}, {"patch", kTrims}, {"neckline", kTrims}, {"garter", kTrims}, {"ribbon", kTrims}, {"band", kTrims},
+        {"gold", kMetal}, {"silver", kMetal}, {"metal", kMetal}, {"gem", kMetal}, {"light", kMetal}, {"glass", kMetal}, {"plate", kMetal}, {"necklace", kMetal}, {"pearl", kMetal}, {"stud", kMetal}, {"accessor", kMetal},
+        {"gear", kGear}, {"equipment", kGear}, {"holster", kGear}, {"strap", kGear}, {"harness", kGear}, {"belt", kGear}, {"pouch", kGear}, {"gun", kGear},
+        {"knife", kGear}, {"katana", kGear}, {"sword", kGear}, {"soubi", kGear}, {"goods", kGear},
+        {"shoe", kShoes}, {"boot", kShoes}, {"heel", kShoes}, {"sock", kShoes}, {"footwear", kShoes}, {"sandal", kShoes}, {"glove", kShoes},
+        {"bracelet", kMetal}, {"bra", kUnderwear}, {"brief", kUnderwear}, {"tights", kUnderwear},
+        {"skin", kBody}, {"body", kBody}, {"eye", kBody}, {"hair", kBody}, {"face", kBody}, {"head", kBody}, {"hand", kBody}, {"leg", kBody}, {"arm", kBody},
+        {"beard", kBody}, {"tear", kBody},
+    };
+    if (name == "arm bands")
+        return kTrims;
+    if (name.compare(0, 5, "hair ") == 0 || name == "eye patch") // what is worn in the hair, not the hair
+        return kHeadwear;
+    for (const std::string &word : split_words(name))
+        for (const auto &k : known)
+            if (word.compare(0, strlen(k.start), k.start) == 0)
+                return k.kind;
+    return kClothes;
+}
+
 // ---- The panel's state ----
 inline std::string parts_section(const std::string &character, const std::string &costume) { return "Parts " + character + "/" + costume; }
-inline bool part_state_parse(const char *text, bool &on, float rgb[3], float *opacity = nullptr, bool *hidden = nullptr) {
+inline bool part_state_parse(const char *text, bool &on, float rgb[3], float *opacity = nullptr, bool *hidden = nullptr, PartPlace *place = nullptr) {
     std::vector<std::string> words = split_words(text);
     bool hide = words.size() > 2 && words.back() == "hide"; // a trailing word: the part's meshes hidden
     if (hide)
         words.pop_back();
+    PartPlace at;
+    if (words.size() > 2 && words.back().compare(0, 3, "at=") == 0) { // and before it: where they are moved to
+        if (!part_place_parse(words.back().c_str() + 3, at))
+            return false;
+        at.up = std::clamp(at.up, -kPlaceShift, kPlaceShift), at.ahead = std::clamp(at.ahead, -kPlaceShift, kPlaceShift);
+        at.tilt = std::clamp(at.tilt, -kPlaceTilt, kPlaceTilt), at.size = std::clamp(at.size, 100 - kPlaceSize, 100 + kPlaceSize);
+        words.pop_back();
+    }
     if (words.size() < 2 || words.size() > 3 || (words[0] != "on" && words[0] != "off") || !parse_rgb255(words[1].c_str(), rgb))
         return false;
     int percent = 100;
@@ -185,11 +299,14 @@ inline bool part_state_parse(const char *text, bool &on, float rgb[3], float *op
         *opacity = percent / 100.0f;
     if (hidden)
         *hidden = hide;
+    if (place)
+        *place = at;
     return true;
 }
-inline std::string part_state_format(bool on, const float rgb[3], float opacity = 1, bool hidden = false) {
+inline std::string part_state_format(bool on, const float rgb[3], float opacity = 1, bool hidden = false, const PartPlace &place = PartPlace()) {
     int percent = (int)(opacity * 100 + 0.5f);
-    return std::string(on ? "on " : "off ") + format_rgb255(rgb) + (percent < 100 ? " " + std::to_string(percent < 0 ? 0 : percent) : "") + (hidden ? " hide" : "");
+    return std::string(on ? "on " : "off ") + format_rgb255(rgb) + (percent < 100 ? " " + std::to_string(percent < 0 ? 0 : percent) : "") + (place.none() ? "" : " at=" + part_place_format(place)) +
+           (hidden ? " hide" : "");
 }
 // A 0.2.0 [Parts] line, "Character.Costume.Part" = "r,g,b": its section and state; the part is renamed to the data's
 // part whose Alias (or name) matches, ignoring case and '_' against ' '. False when it does not read.
@@ -218,10 +335,30 @@ struct PartState {
     bool on = false;
     float rgb[3] = {0.5f, 0.5f, 0.5f}, opacity = 1;
     bool hidden = false; // a hideable part's meshes not drawn
+    PartPlace place;     // a movable one's moved, from where they sit on the wearer
 };
-// The states from a costume's INI rows (name, value): a part's own row, else its group's (RE5's rule), else off at its
-// default color.
-inline std::vector<PartState> part_states_from(const std::vector<PartDef> &defs, const std::vector<std::pair<std::string, std::string>> &rows) {
+// Where a part goes on a wearer ("Helena.Usa"): her own Fit, else her character's, and the panel's place on top of it.
+inline PartPlace part_place(const PartDef &d, const PartState &s, const std::string &wearer) {
+    PartPlace fit, out;
+    if (!d.movable)
+        return out;
+    for (const std::string &name : {wearer.substr(0, wearer.find('.')), wearer})
+        for (const auto &f : d.fits)
+            fit = f.first == name ? f.second : fit;
+    out.up = fit.up + s.place.up, out.ahead = fit.ahead + s.place.ahead, out.tilt = fit.tilt + s.place.tilt, out.size = fit.size * s.place.size / 100;
+    return out;
+}
+// A part's state with no row: off, at its default color, and drawn unless an outfit has something in its place.
+inline PartState part_default(const PartDef &d) {
+    PartState s;
+    std::copy(d.color, d.color + 3, s.rgb);
+    s.hidden = d.away;
+    return s;
+}
+// The states from a costume's INI rows (name, value): a part's own row, else its group's (RE5's rule), else part_default.
+// `hair`: the row a worn mod brings for the wearer's hair, while she has none.
+static const char *const kHairPart = "hair";
+inline std::vector<PartState> part_states_from(const std::vector<PartDef> &defs, const std::vector<std::pair<std::string, std::string>> &rows, const std::string &hair = {}) {
     auto row = [&](const std::string &name) -> const std::string * {
         for (const auto &r : rows)
             if (r.first == name)
@@ -230,25 +367,37 @@ inline std::vector<PartState> part_states_from(const std::vector<PartDef> &defs,
     };
     std::vector<PartState> out;
     for (const PartDef &d : defs) {
-        PartState s;
-        for (int i = 0; i < 3; i++)
-            s.rgb[i] = d.color[i];
+        PartState s = part_default(d);
         const std::string *text = row(d.name);
         if (!text && !d.group.empty())
             text = row(d.group);
-        if (text && !part_state_parse(text->c_str(), s.on, s.rgb, &s.opacity, &s.hidden))
-            s = PartState(), s.rgb[0] = d.color[0], s.rgb[1] = d.color[1], s.rgb[2] = d.color[2];
+        if (!text && !hair.empty() && d.name == kHairPart)
+            text = &hair;
+        if (text && !part_state_parse(text->c_str(), s.on, s.rgb, &s.opacity, &s.hidden, &s.place))
+            s = part_default(d);
         s.hidden = s.hidden && d.hideable;
+        s.place = d.movable ? s.place : PartPlace();
         out.push_back(s);
     }
     return out;
 }
-// The row a reset leaves for a part: none (empty), or "off <default>" while its group has a row, which would otherwise
+// The states of a costume of which nothing is worn but its hair: a cutscene's face, of the one worn (`from`, its states `now`),
+// takes its hair from it. Empty: the worn one's hair has no color, or this one has no such part.
+inline std::vector<PartState> hair_states(const std::vector<PartDef> &from, const std::vector<PartState> &now, const std::vector<PartDef> &to) {
+    std::vector<PartState> out(to.size());
+    bool any = false;
+    for (size_t i = 0; i < from.size() && i < now.size(); i++)
+        for (size_t k = 0; k < to.size(); k++)
+            if (from[i].name == kHairPart && to[k].name == kHairPart && now[i].on && now[i].opacity > 0)
+                out[k] = now[i], out[k].hidden = false, out[k].place = PartPlace(), any = true;
+    return any ? out : std::vector<PartState>();
+}
+// The row a reset leaves for a part: none (empty), or its default's while its group has a row, which would otherwise
 // stand for it again.
 inline std::string part_reset_row(const PartDef &d, const std::vector<std::pair<std::string, std::string>> &rows) {
     for (const auto &r : rows)
         if (!d.group.empty() && r.first == d.group)
-            return part_state_format(false, d.color);
+            return part_state_format(false, d.color, 1, d.away);
     return {};
 }
 // The layers a texture gets from the parts that use it, in data order: a part that is on with some opacity.

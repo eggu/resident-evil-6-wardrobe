@@ -14,8 +14,10 @@
 #include "../src/tints.h"
 #include "../src/figure.h"
 
-static bool slurp(const char *path, std::vector<uint8_t> &out) {
-    FILE *f = fopen(path, "rb");
+static bool slurp(const char *name, std::vector<uint8_t> &out) {
+    std::string path = name; // the data files name each other as Windows does
+    std::replace(path.begin(), path.end(), '\\', '/');
+    FILE *f = fopen(path.c_str(), "rb");
     if (!f)
         return false;
     fseek(f, 0, SEEK_END);
@@ -103,6 +105,15 @@ static int compose(int argc, char **argv) {
                 job->rings[(size_t)i] *= (float)figure::leg_growth(shape, kRingY[i], kRingR[i]);
     }
     std::map<std::string, std::shared_ptr<const LabelMask>> masks;
+    MaskOf mask_of = [&](const std::string &file) {
+        if (!masks.count(file)) {
+            std::vector<uint8_t> data;
+            LabelMask m;
+            bool okay = slurp((std::string(argv[4]) + "/" + file).c_str(), data) && mask_read(data.data(), data.size(), m);
+            masks[file] = okay ? std::make_shared<const LabelMask>(m) : nullptr;
+        }
+        return masks[file];
+    };
     std::vector<ArcEntry> entries = arc_entries(arc.data(), arc.size());
     std::map<size_t, TexturePaint> plan;
     for (size_t i = 0; i < entries.size(); i++) {
@@ -114,16 +125,8 @@ static int compose(int argc, char **argv) {
             p.tinted = true, memcpy(p.tint, t->second.data(), sizeof p.tint);
         for (const PartUse &u : texture_uses(defs, states, entries[i].path, true)) {
             PaintLayer l;
-            if (!u.mask.empty()) {
-                if (!masks.count(u.mask)) {
-                    std::vector<uint8_t> data;
-                    LabelMask m;
-                    bool okay = slurp((std::string(argv[4]) + "/" + u.mask).c_str(), data) && mask_read(data.data(), data.size(), m);
-                    masks[u.mask] = okay ? std::make_shared<const LabelMask>(m) : nullptr;
-                }
-                if (!(l.mask = masks[u.mask]))
-                    return fprintf(stderr, "cannot read mask %s\n", u.mask.c_str()), 1;
-            }
+            if (!u.mask.empty() && !(l.mask = mask_of(u.mask)))
+                return fprintf(stderr, "cannot read mask %s\n", u.mask.c_str()), 1;
             l.label = u.label, l.opacity = u.opacity, l.base = u.base;
             for (int k = 0; k < 3; k++)
                 l.rgb[k] = (uint8_t)(u.rgb[k] * 255 + 0.5f);
@@ -166,7 +169,10 @@ static int compose(int argc, char **argv) {
         if (p.any())
             plan[i] = p;
     }
-    hide_plan(entries, hidden_maps(defs, states), plan, setMrl);
+    const char *wearer = getenv("WEARER"); // WEARER=Helena.Usa: its Fit= lines
+    const std::string in = lower(argv[2]);
+    const bool head = in.find("head", in.find_last_of('/') + 1) != std::string::npos; // its head's parts
+    hide_plan(entries, hidden_maps(defs, states, head, mask_of), plan, setMrl, moved_maps(defs, states, wearer ? wearer : ""));
     std::map<size_t, ArcReplacement> replaced;
     if (entries.empty() || !recolor_entries(entries, plan, [&](const ArcEntry &e, std::vector<uint8_t> &o) { return unpack(arc, e, o); }, replaced))
         return fprintf(stderr, "cannot recolor\n"), 1;

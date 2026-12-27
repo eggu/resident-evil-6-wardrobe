@@ -148,6 +148,9 @@ struct Variant {
     bool stockings = false;  // modinfo.ini Stockings=yes: the costume's own legs and their maps are kept, its stocking data fits
     std::string look = {};   // modinfo.ini Stocking=: a look ([Stockings] format) put on when the mod is chosen and no stockings are worn
     std::string body = {};   // modinfo.ini Body=Sherry: the woman whose figure it is made on; other wearers get it fitted to theirs (fit.h)
+    bool tuckHair = false;   // modinfo.ini Tuckhair=yes: another wearer's hair goes inside its collar or scarf (outfit_model.h tuck_hair)
+    std::string figure = {}; // modinfo.ini Figure=150,95,105,110,100: the body shape it is worn with until another is set for it (figure.h)
+    std::string hair = {};   // modinfo.ini Hair=27,28,34 [opacity in %]: the wearer's hair color until her Hair part is set by hand (outfit_hair)
 };
 inline bool variant_covers(const Variant &v, int character, int costume) {
     for (const auto &f : v.files) {
@@ -167,11 +170,13 @@ inline std::string variant_name(std::string relative) {
 // The INI sections kept for the panel, parts.cpp and outfit.cpp: any other is gone after the next save.
 inline bool kept_section(const std::string &name) {
     std::string low = lower(name);
-    for (const char *own : {"panel", "preset", "preset shuffle off", "stocking preset", "stocking shuffle off", "shuffle off", "outfit", "wear", "figure", "figures", "stockings"})
+    for (const char *own : {"panel", "preset", "preset shuffle off", "preset removed", "stocking preset", "stocking shuffle off", "shuffle off", "outfit", "wear", "figure", "figures", "briefs", "stockings"})
         if (low == own)
             return true;
     return low.compare(0, 6, "parts ") == 0 || low.compare(0, 5, "tint ") == 0;
 }
+// The entry `step` (-1, 1) from `at` in a list of `count`, around its ends.
+inline size_t step_choice(size_t at, size_t count, int step) { return count ? (at + (step < 0 ? count - 1 : 1)) % count : 0; }
 // "(shuffle)" as a costume's mod: another of its mods or the game's own ("original") at every load (RE5 Wardrobe),
 // kept in [Mods]; a mod or "original" can be left out ([Shuffle off]).
 static const char *const kModShuffle = "(shuffle)", *const kModOriginal = "original";

@@ -68,6 +68,8 @@ class Mod:
             r = bytearray(row)
             stride = r[10]
             count = len(verts) // stride
+            if count > 65535:
+                raise ValueError(f'{count} vertices in a mesh, {count - 65535} too many')
             struct.pack_into('<H', r, 2, count)
             struct.pack_into('<IIII', r, 12, 0, len(vb), struct.unpack_from('<I', r, 20)[0], len(ib) // 2)
             struct.pack_into('<I', r, 28, len(indices))
@@ -92,6 +94,18 @@ class Mod:
         struct.pack_into('<5I', head, 0x2c, mats_at, rows_at, vb_at, ib_at, ib_at + len(ib))
         tail = d[self.ib_end:]
         return bytes(head + hashes + rows + struct.pack('<I', len(boxes) // BOX) + boxes + vb + ib + tail)
+
+
+MRL_NUMBERS = 0x7b2c214c  # the row of a material that says where its numbers are: how strong its detail map is and how often repeated [8:10], its specular color and power [36:40]
+
+
+def mrl_rows(block):
+    """(where it is, what it is, its kind, its value) of each row of a material's parameters."""
+    for p in range(0, len(block) - 11, 12):
+        info, value, what = struct.unpack_from('<III', block, p)
+        if (info >> 8) & 0xff != 0xcd:
+            return
+        yield p, what, info & 0xf, value
 
 
 def mrl_add_material(d, row, block, textures, name_hash):
@@ -144,6 +158,23 @@ def mrl_material(d, name_hash):
             size, at = struct.unpack_from('<I', row, 8)[0], struct.unpack_from('<I', row, 52)[0]
             return row, d[at:at + size], {k + 1: d[tex_at + k * 76:tex_at + (k + 1) * 76] for k in range(texs)}
     raise KeyError('material %08x' % name_hash)
+
+
+def mrl_set_material(d, name_hash, block, textures):
+    """The MRL with these parameters for that material, no longer than they were; `textures` as mrl_material gives them, new ones after the others."""
+    texs, (tex_at,) = struct.unpack_from('<I', d, 12)[0], struct.unpack_from('<I', d, 20)
+    row, old, _ = mrl_material(d, name_hash)
+    if len(block) != len(old):
+        raise ValueError(f'{len(block)} bytes of parameters for {len(old)}')
+    at, more = struct.unpack_from('<I', row, 52)[0], [textures[k] for k in range(texs + 1, len(textures) + 1)]
+    out = bytearray(d)
+    out[at:at + len(block)] = block
+    if more:  # the table moves to the end of the file, where it can grow
+        out += b'\0' * (-len(out) % 16)
+        struct.pack_into('<I', out, 12, texs + len(more))
+        struct.pack_into('<I', out, 20, len(out))
+        out += d[tex_at:tex_at + texs * 76] + b''.join(more)
+    return bytes(out)
 
 
 def neck_meshes(src, donor, skin_materials, y_min, radius):

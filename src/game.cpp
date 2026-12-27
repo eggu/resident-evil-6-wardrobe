@@ -6,7 +6,7 @@
 // chosen costume's classes next to the stage's (0x58a350) and writes the choice into the slot only when the player is
 // created, so the body and its head/hand classes (which follow the body's id) all use it. Cutscenes load the stage
 // costume's models by path; load_resource sends those loads to the chosen costume's models.
-#include "wardrobe.h"
+#include "archive_files.h"
 #include "resolve.h"
 #include "arc.h"
 #include <algorithm>
@@ -38,6 +38,10 @@ static volatile uint8_t stageCostume[kCharacters] = {kGameDefault, kGameDefault,
 bool unworn_in_campaign(int character, int costume) {
     return character >= 0 && character < kCharacters && stage_only(character, costume, stageCostume[character], story_choice(character)) &&
            campaign_mode();
+}
+uint8_t worn_in_campaign(int character) {
+    return character >= 0 && character < kCharacters && campaign_mode() ? resolve_costume(character, stageCostume[character], story_choice(character))
+                                                                        : kGameDefault;
 }
 // Game thread only. True when the slot's costume was changed.
 static bool apply(BYTE *slot, int index, const char *when) {
@@ -164,6 +168,17 @@ static void THISCALL preload_class(BYTE *self, int kind, int character, int cost
     }
     originalPreloadClass(self, kind, character, costume, flag);
 }
+// The state of wear (texture set n) for a costume, or -1; every user of it asks here (preload, materials).
+typedef int(THISCALL *VariantFn)(void *, int, int, int *, int *);
+static VariantFn originalCostumeVariant;
+static int THISCALL costume_variant(void *mode, int character, int costume, int *set, int *mask) {
+    int digit = 0, state = originalCostumeVariant(mode, character, costume, &digit, mask);
+    if (state < 0)
+        return state;
+    if (set)
+        *set = digit;
+    return existing_state(character, digit, state);
+}
 static void *THISCALL create_player(BYTE *players, int index) {
     BYTE *slots = player_slots();
     bool story = campaign_mode();
@@ -223,7 +238,6 @@ static const unsigned kMaterialOverride = 0x114;
 static void give_variant_material(BYTE *unit, int character, const char *modelPath) {
     if (!readable(unit + kMaterialOverride, 4) || *(void **)(unit + kMaterialOverride) || !readable(*(void **)exe.mode, 4))
         return;
-    typedef int(THISCALL * VariantFn)(void *, int, int, int *, int *);
     typedef void(THISCALL * SetMaterialFn)(BYTE *, void *);
     typedef void(THISCALL * ReleaseFn)(void *);
     int set = 0, mask = 0;
@@ -256,7 +270,6 @@ static void give_head_material(BYTE *unit) {
     const uint8_t stage = character < 0 ? kGameDefault : stageCostume[character], worn = character < 0 ? kGameDefault : story_choice(character);
     if (stage == kGameDefault || worn == kGameDefault)
         return;
-    typedef int(THISCALL * VariantFn)(void *, int, int, int *, int *);
     typedef void(THISCALL * SetMaterialFn)(BYTE *, void *);
     typedef void(THISCALL * ReleaseFn)(void *);
     int set = 0, mask = 0;
@@ -415,9 +428,20 @@ GameView game_view() {
 // as the game does (0x5888a6) and set to be loaded. All of them together: they share textures and materials by path.
 // The old player still stands then, and holds its model and textures. The game finds what is loaded by path, so it took
 // those for the new archive's and only the materials were new: a checkerboard where the two mods name them differently.
+// Its cloth's chains too: hair and cloth on bones the old outfit had no chains for stood still (2026-12-28).
 // What the new archive holds is forgotten as it opens (0xf25e60 takes the name off the list; whoever holds the resource
 // keeps it, and its last release frees it).
-static const uint32_t kMaterialType = 0x2749c8a8; // MRL (kMrlType of outfit.h)
+static const uint32_t kMaterialType = 0x2749c8a8, kChainType = 0x535d969f, kCclType = 0x0026e7ff; // MRL, CTC, CCL (as in outfit.h)
+static uintptr_t class_of(uint32_t type) { // what a costume's archive holds under its own path, or 0
+    switch (type) {
+    case kModelType: return exe.modelDti;
+    case kTexType: return exe.textureDti;
+    case kMaterialType: return exe.materialDti;
+    case kChainType: return exe.chainDti;
+    case kCclType: return exe.chainCollisionDti;
+    default: return 0;
+    }
+}
 static const unsigned kGroupNow = 0x304b0, kGroupCount = 0x30400, kGroupEntries = 0x3040c, kGroupStride = 0x14, kEntryPath = 4,
                       kEntryResource = 8, kEntryState = 0xc, kResourceFlags = 0x50;
 static const int kStageGroup = 3, kUnused = 0, kToLoad = 1, kLoaded = 1; // the entry's states; the resource's flag
@@ -443,15 +467,10 @@ static void reread(const std::string &file, int who) {
     rereadFiles.insert(file);
 }
 static std::vector<ArcEntry> archive_table(const std::wstring &path) {
-    HANDLE f = open_unhooked(path, false);
-    if (f == INVALID_HANDLE_VALUE)
-        return {};
-    std::vector<uint8_t> head(kArcDataStart);
-    DWORD got = 0;
-    LARGE_INTEGER size{};
-    const bool ok = GetFileSizeEx(f, &size) && ReadFile(f, head.data(), (DWORD)head.size(), &got, nullptr);
-    CloseHandle(f);
-    return ok ? arc_entries(head.data(), got, (size_t)size.QuadPart) : std::vector<ArcEntry>();
+    File f(open_unhooked(path, false));
+    std::vector<ArcEntry> entries;
+    uint64_t size = 0;
+    return f.ok() && read_table(f, entries, size) ? entries : std::vector<ArcEntry>();
 }
 void archive_opening(const std::string &file, const std::wstring &from) {
     std::lock_guard<std::mutex> hold(rereadLock);
@@ -464,7 +483,7 @@ void archive_opening(const std::string &file, const std::wstring &from) {
     std::string kept;
     int count = 0;
     for (const ArcEntry &e : table) {
-        const uintptr_t dti = e.type == kModelType ? exe.modelDti : e.type == kTexType ? exe.textureDti : e.type == kMaterialType ? exe.materialDti : 0;
+        const uintptr_t dti = class_of(e.type);
         if (!dti || e.path.compare(0, 14, "data\\chara\\pl\\") || !names.insert(std::to_string(e.type) + e.path).second)
             continue;
         void *old = loaded_resource(dti, e.path.c_str());
@@ -512,12 +531,17 @@ static void install_reload() {
     else if (MH_CreateHook((void *)exe.requestArchive, (void *)request_archive, (void **)&originalRequestArchive) != MH_OK ||
              MH_EnableHook((void *)exe.requestArchive) != MH_OK)
         log_line("Archive request hook failed: another mod on the same costume shows from the next chapter or the title");
+    else if (!exe.ok(Group::Chains))
+        log_line(("The hair and cloth of another mod on the same costume may hang still until the next chapter or the title, not found: " + exe.missing[(int)Group::Chains]).c_str());
 }
 
 bool install_game_hooks() {
     if (MH_CreateHook((void *)exe.stageCostumes, (void *)stage_costumes, (void **)&originalStageCostumes) != MH_OK ||
         MH_EnableHook((void *)exe.stageCostumes) != MH_OK)
         return log_line("Stage costume hook failed; story costumes disabled"), false;
+    if (MH_CreateHook((void *)exe.costumeVariant, (void *)costume_variant, (void **)&originalCostumeVariant) != MH_OK ||
+        MH_EnableHook((void *)exe.costumeVariant) != MH_OK)
+        return log_line("State of wear hook failed; story costumes disabled"), false;
     if (MH_CreateHook((void *)exe.preloadClass, (void *)preload_class, (void **)&originalPreloadClass) != MH_OK ||
         MH_CreateHook((void *)exe.createPlayer, (void *)create_player, (void **)&originalCreatePlayer) != MH_OK ||
         MH_CreateHook((void *)exe.modelFlags, (void *)model_flags, (void **)&originalModelFlags) != MH_OK ||

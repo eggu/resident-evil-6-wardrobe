@@ -461,20 +461,15 @@ inline float ring_at(const float *ys, const float *rings, int n, float y) {
 }
 inline float leg_ring(const float *rings, float y) { return ring_at(kRingY, rings, kLegRings, y); }
 // The torso's mean radius from the hips to the bust (Sherry Monitor's body map, 2026-12-23; the others' are within 1 of
-// it), even from there over the shoulders, and an arm's by the share of its length out to the wrist, the hand as the wrist.
-static const int kTorsoRings = 9, kArmRings = 7;
+// it), even from there over the shoulders and down the arms.
+static const int kTorsoRings = 9;
 static const float kTorsoY[kTorsoRings] = {100, 104, 108, 112, 116, 120, 124, 128, 132};
 static const float kTorsoR[kTorsoRings] = {11.8f, 10.9f, 9.9f, 9.2f, 9.5f, 10.0f, 10.8f, 12.0f, 12.0f};
-static const float kArmAt[kArmRings] = {0, 0.2f, 0.4f, 0.55f, 0.7f, 0.85f, 1}, kArmR[kArmRings] = {4.4f, 4.0f, 3.6f, 3.5f, 3.1f, 2.65f, 2.5f};
 static const float kBodyPull = 0.7f; // a body is cut looser than the legs: it takes this share of their stretch (user, 2026-12-23)
-static const float kArmRest = 2.7f, kArmJoin = 8; // as set just above the wrist; from the shoulder's ring to the arm's over this far out
-// Their rings as a leg's of the same pull: the torso's go on from the hips', where the two meet.
+// Their rings as a leg's of the same pull: the torso's go on from the hips', where the two meet. A sleeve is cut to the
+// arm, so it is as sheer all along, and as the shoulder it is sewn to (user, 2026-12-24).
 inline float torso_ring(const float *rings, float y) { return kRingR[kLegRings - 1] / kTorsoR[0] * ring_at(kTorsoY, rings, kTorsoRings, y); }
-inline float arm_ring(const float *torso, float along, float armLength) {
-    float arm = kRestR / kArmRest * ring_at(kArmAt, kArmR, kArmRings, along / armLength), t = std::clamp(along / kArmJoin, 0.0f, 1.0f);
-    float shoulder = torso_ring(torso, kTorsoY[kTorsoRings - 1]);
-    return shoulder + (arm - shoulder) * t * t * (3 - 2 * t);
-}
+inline float arm_ring(const float *torso) { return torso_ring(torso, kTorsoY[kTorsoRings - 1]); }
 // The denier of a fabric pulled over the leg: the same yarn round a wider leg covers it less. `rings`: the radii of the
 // leg worn (kRingR, grown by the body shape). The pull is even round a ring; only at the hips the texel's own distance
 // from the axis counts too, by half (the buttocks stand out; lower down it left smudges at the knee).

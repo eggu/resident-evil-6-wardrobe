@@ -79,7 +79,7 @@ void set_wear_choice(int character, uint8_t costume, int state) {
     std::string v = state < 0 ? std::string() : std::to_string(state);
     ini_put("Wear", outfit_format(character, costume), v.empty() ? nullptr : &v);
     save_settings();
-    figure_viewer_reload();
+    figure_viewer_reload(character, costume);
     parts_changed();
 }
 std::wstring wear_serve(const std::string &file) {
@@ -97,7 +97,7 @@ std::string wear_status() {
 
 // Set n composed as state k into `target` (through a .tmp file); false with the reason in `why`.
 static bool compose_state(const std::wstring &setPath, int n, const std::wstring &chosenPath, int k, const std::wstring &target, std::string &why) {
-    File set(open_unhooked(setPath, false)), chosen(open_unhooked(chosenPath, false));
+    File set(open_unhooked(setPath, false), setPath), chosen(open_unhooked(chosenPath, false), chosenPath);
     std::vector<ArcEntry> setTable, chosenTable;
     uint64_t size;
     if (!set.ok() || !chosen.ok() || !read_table(set, setTable, size) || !read_table(chosen, chosenTable, size))
@@ -106,18 +106,12 @@ static bool compose_state(const std::wstring &setPath, int n, const std::wstring
     sources.tables = {&setTable, &chosenTable};
     File *files[2] = {&set, &chosen};
     std::vector<outfit::PlanEntry> plan = wear::plan(setTable, n, 0, chosenTable, k, 1);
-    std::wstring tmp = target + L".tmp";
-    bool okay;
-    {
-        File out(open_unhooked(tmp, true));
-        okay = out.ok() && outfit::write_plan(
-                               plan, sources, [&](int source, size_t at, size_t len, std::vector<uint8_t> &b) { return files[source]->read(at, len, b); },
-                               [&](const uint8_t *p, size_t len) { return out.write(p, len); });
-    }
-    if (!okay || !MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(tmp.c_str());
+    ArcWriter out(target);
+    if (!outfit::write_plan(
+            plan, sources, [&](int source, size_t at, size_t len, std::vector<uint8_t> &b) { return out.copy(*files[source], at, len, b); },
+            [&](const uint8_t *p, size_t len) { return out.write(p, len); }) ||
+        !out.finish())
         return why = "the cache file could not be written (disk full?)", false;
-    }
     return true;
 }
 // One costume's chosen state under every other state's file: lower-case set archive -> composed file.
@@ -139,7 +133,7 @@ static bool compose_costume(int c, uint8_t id, int k, std::map<std::string, std:
         char hex[16];
         snprintf(hex, sizeof hex, "%08x", h);
         std::wstring target = cache_folder() + L"\\" + wide(file.substr(0, file.size() - 4) + ".wear." + hex + ".arc");
-        if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES)
+        if (cache_ready(target))
             touch(target);
         else if (!compose_state(setPath, n, chosenPath, k, target, why))
             return false;

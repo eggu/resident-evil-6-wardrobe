@@ -1,5 +1,6 @@
 // The panel's language ([Panel] Language: en, ko or auto = the Windows language). T(english, korean) picks a text;
 // tr(english) looks up a row label or a data name (necklines, band numbers) and keeps the English when it has none.
+// Part names (Wardrobe\_parts) are never looked up: they stay English, so new parts need no update of the mod.
 // Korean needs the Hangul glyphs main.cpp merges into the font; without them the panel stays English.
 #pragma once
 #include <map>
@@ -29,22 +30,8 @@ inline const char *tr(const char *en) {
         {"strap pattern length", "끈 무늬 길이"},
         {"clasp drop", "고리 처짐"}, {"clasp height", "고리 높이"}, {"clasp position", "고리 위치"}, {"clasp width", "고리 너비"},
         {"bow drop", "리본 처짐"}, {"bow height", "리본 높이"}, {"bow position", "리본 위치"}, {"bow width", "리본 너비"},
-        // part names (Wardrobe\_parts); the rest stay as the data names them
-        {"skin", "피부"}, {"eyes", "눈"}, {"eyelash", "속눈썹"}, {"hair", "머리카락"}, {"face", "얼굴"}, {"hands", "손"},
-        {"boots", "부츠"}, {"body", "몸"}, {"pants", "바지"}, {"eye shine", "눈 반사광"}, {"jacket", "재킷"},
-        {"body skin", "몸 피부"}, {"vest", "조끼"}, {"shirt", "셔츠"}, {"head", "머리"}, {"gear", "장비"}, {"stole", "스톨"},
-        {"shirts", "셔츠"}, {"dress", "드레스"}, {"cape", "망토"}, {"shoes", "구두"}, {"heels", "굽"}, {"gems", "보석"}, {"suit", "슈트"}, {"plates", "보호판"},
-        {"panels", "패널"}, {"lights", "빛 줄기"}, {"trim", "테두리"}, {"gold", "금색 장식"}, {"silver", "은색 장식"}, {"cords", "끈 장식"}, {"feathers", "깃털"}, {"bra", "브라"}, {"briefs", "팬티"}, {"straps", "하네스 끈"}, {"lace", "레이스와 벨트"}, {"bottom", "하의"}, {"accessories", "액세서리"}, {"gun", "총"}, {"glove", "장갑"}, {"cloth", "천"},
-        {"arms", "팔"}, {"leather", "가죽"}, {"holster", "홀스터"}, {"trousers", "바지"}, {"shoes", "신발"}, {"legs", "다리"},
-        {"eyeshadow", "아이섀도"}, {"dress", "드레스"}, {"sword", "검"}, {"suits", "슈트"}, {"socks", "양말"},
-        {"sleeves", "소매"}, {"shoe", "신발"}, {"sandal", "샌들"}, {"pouches and shoes", "파우치와 신발"},
-        {"necklace", "목걸이"}, {"logo", "로고"}, {"knife", "나이프"}, {"katana", "카타나"}, {"jacket body", "재킷 몸판"},
-        {"hooded", "후드"}, {"hat", "모자"}, {"gloves", "장갑"}, {"glass", "유리"}, {"flower", "꽃"}, {"equipment", "장비"},
-        {"emblem", "엠블럼"}, {"denim", "데님"}, {"coat", "코트"}, {"cap", "모자"}, {"beard", "수염"}, {"armor", "갑옷"},
-        {"arm bands", "팔 밴드"}, {"patch", "패치"}, {"metal", "금속"}, {"inner", "안감"}, {"harness", "하네스"},
-        {"holsters and pouches", "홀스터와 파우치"}, {"holster and straps", "홀스터와 끈"}, {"dress under", "드레스 안"},
-        {"bodysuit", "바디슈트"}, {"blouse", "블라우스"}, {"belts", "벨트"}, {"belt and pouch", "벨트와 파우치"},
-        {"belt and cuffs", "벨트와 소맷단"}, {"neckline", "목선"},
+        // the kinds of parts (part_data.h part_kind)
+        {"Clothes", "옷"}, {"Headwear", "모자와 머리 장식"}, {"Trims", "장식"}, {"Metal and gems", "금속과 보석"}, {"Gear", "장비"}, {"Shoes and gloves", "신발과 장갑"}, {"Underwear and tights", "속옷과 타이즈"},
         // parts and tint rows
         {"texture", "텍스처"}, {"mode", "방식"}, {"color filter", "색 필터"}, {"brightness", "밝기"}, {"opacity", "불투명도"},
     };

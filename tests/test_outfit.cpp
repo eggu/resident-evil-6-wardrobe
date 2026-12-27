@@ -61,6 +61,24 @@ static std::vector<uint8_t> model() {
     d.resize(d.size() + 4, 0);
     return d;
 }
+// The same with a shadow beside it, a mesh no distance draws, of vertices of its own: a triangle on three of the strip's points and one
+// that leaves them.
+static std::vector<uint8_t> shaded_model() {
+    std::vector<uint8_t> d = model();
+    const uint32_t rows = rd<uint32_t>(d, 0x30), vb = rd<uint32_t>(d, 0x34), ib = rd<uint32_t>(d, 0x38);
+    std::vector<uint8_t> row(d.begin() + rows, d.begin() + rows + kRow), points(d.begin() + vb, d.begin() + vb + 3 * 28), away(points.end() - 28, points.end());
+    put<uint16_t>(away, 0, 100), points.insert(points.end(), away.begin(), away.end());
+    put<uint16_t>(row, 0, kHidden), put<uint32_t>(row, 4, 0xff001000), put<uint32_t>(row, 16, 4 * 28), put<uint32_t>(row, 24, 6), row[37] = 0;
+    std::vector<uint8_t> index;
+    for (uint16_t i : {0, 1, 2, 0, 1, 3})
+        put<uint16_t>(index, index.size(), i);
+    d.insert(d.begin() + ib + 12, index.begin(), index.end());
+    d.insert(d.begin() + ib, points.begin(), points.end());
+    d.insert(d.begin() + rows + kRow, row.begin(), row.end());
+    put<uint16_t>(d, 8, 2), put<uint32_t>(d, 0xc, 8), put<uint32_t>(d, 0x10, 12), put<uint32_t>(d, 0x14, 4), put<uint32_t>(d, 0x18, 8 * 28);
+    put<uint32_t>(d, 0x34, vb + kRow), put<uint32_t>(d, 0x38, ib + kRow + 4 * 28), put<uint32_t>(d, 0x3c, ib + kRow + 4 * 28 + 24);
+    return d;
+}
 // An MRL with one material (name hash `name`) naming texture `tex` and the shared blood map.
 static std::vector<uint8_t> mrl(uint32_t name, const char *tex) {
     std::vector<uint8_t> d(0x20, 0);
@@ -82,10 +100,45 @@ static std::vector<uint8_t> mrl(uint32_t name, const char *tex) {
     return d;
 }
 
+// A chain file of a breast's two joints, its cone forward and 0.8 wide.
+static std::vector<uint8_t> breast_chain() {
+    std::vector<uint8_t> d(60 + 80 + 2 * 96, 0);
+    put<uint32_t>(d, 16, 1), put<uint32_t>(d, 60, 2);
+    for (size_t j = 0; j < 2; j++) {
+        const size_t at = 140 + j * 96;
+        put<uint16_t>(d, at, (uint16_t)(120 + j)), put<float>(d, at + 80, 0.8f);
+        put<float>(d, at + 24, 1), put<float>(d, at + 36, 1), put<float>(d, at + 48, -1);
+    }
+    return d;
+}
+
 int main() {
+    { // a breast's chain on another woman's joints: the cone leans along them, and is narrower the farther they are from the surface
+        const std::set<uint8_t> ids = {120, 121};
+        Bones was, now;
+        was.n = 2, was.id = {120, 121}, was.parent = {255, 0}, was.world = {{0, 0, 0}, {0, 0, 8}};
+        now = was;
+        std::vector<uint8_t> d = breast_chain();
+        fit_chains(d, was, now, ids);
+        assert(d == breast_chain()); // joints that stayed
+        now.world = {{0, 0, -8}, {0, 0, 4}};
+        fit_chains(d, was, now, ids);
+        assert(std::fabs(rd<float>(d, 140 + 80) - 0.4f) < 1e-5 && std::fabs(rd<float>(d, 140 + 24) - 1) < 1e-5 && rd<float>(d, 236 + 80) == 0.8f);
+        d = breast_chain(), now.world = {{0, 0, 0}, {0, -6, 6}}; // hanging: the axis follows, the angle stays
+        fit_chains(d, was, now, ids);
+        assert(std::fabs(rd<float>(d, 140 + 20) + std::sqrt(0.5f)) < 1e-5 && std::fabs(rd<float>(d, 140 + 24) - std::sqrt(0.5f)) < 1e-5 && std::fabs(rd<float>(d, 140 + 80) - 0.8f) < 1e-5);
+        for (size_t cut : {size_t(10), size_t(100), d.size() - 1}) { // damaged: left alone
+            std::vector<uint8_t> part(breast_chain());
+            part.resize(cut);
+            const std::vector<uint8_t> old = part;
+            fit_chains(part, was, now, ids);
+            assert(part == old);
+        }
+    }
     // tucking leaves the chin, the ears and the skull; the throat and the nape beside the jaw may move
     assert(above_neck({0, 147, 7}) && above_neck({5, 146, 2}) && above_neck({7, 156, -3}));
     assert(!above_neck({0, 145, 2}) && !above_neck({0, 148, -7}));
+    assert(!above_neck({0, 153, 7}, outfit::kMansNeck) && !above_neck({0, 158, -7}, outfit::kMansNeck) && above_neck({0, 157, 7}, outfit::kMansNeck)); // the men's lie higher
     { // an outfit's textures renamed for the receiver, the same length, and back
         std::string path = "data\\chara\\pl\\pl0600\\model\\pl0690_15_dress_BM", tag = outfit::texture_tag(1, 0x10);
         std::string alias = outfit::texture_alias(path, tag);
@@ -125,6 +178,47 @@ int main() {
     Vec3 p = m.position(m.vb);
     assert(std::abs(p.x + 2) < 1e-6 && std::abs(p.y - 140) < 1e-6 && std::abs(p.z + 1) < 1e-6);
 
+    { // a neck under a collar goes inside it, runs out again over the collar's edge, and is itself further up
+        std::vector<Vec3> collar;
+        for (double a = 0; a < 6.3; a += 0.05)
+            for (double r : {1.6, 2.4})
+                collar.push_back({kAxisX + r * std::sin(a), 0, kAxisZ + r * std::cos(a)});
+        const double wide = axis_r(p);
+        double before = 0;
+        for (double top : {139.5, 138.5, 137.5, 136.5, 135.5, 134.5}) { // the neck's lower end in it, then further and further over it
+            std::vector<uint8_t> neck = m.d;
+            for (Vec3 &c : collar)
+                c.y = top;
+            const int moved = tuck_under(neck, {0}, collar, 0.3, 1e9, {}, kTuckFade);
+            Model after;
+            assert(after.parse(neck) && moved == (top > 135 ? 2 : 0));
+            const double r = axis_r(after.position(after.vb));
+            assert(r >= before - 1e-3 && r <= wide + 1e-3 && (top < 139 || std::abs(r - 1.3) < 0.01) && (top > 136 || std::abs(r - wide) < 2e-3));
+            assert(axis_r(after.position(after.vb + 2 * 28)) == axis_r(m.position(m.vb + 2 * 28))); // its top
+            before = r;
+        }
+    }
+    { // hair in a collar goes inside it and no longer swings; what is over the collar's reach stays, a rose on the head pulls nothing
+        std::vector<Vec3> collar;
+        for (double y = 135; y < 139.6; y += 0.3)
+            for (double a = 0; a < 6.3; a += 0.05)
+                collar.push_back({kAxisX + 4 * std::sin(a), y, kAxisZ + 4 * std::cos(a)}), collar.push_back({kAxisX + 0.1 * std::sin(a), y + 20, kAxisZ + 0.1 * std::cos(a)});
+        std::vector<uint8_t> hair = m.d, none = m.d;
+        const uint8_t swings = 2, hangs = 1;
+        for (auto *d : {&hair, &none}) { // each bone on the one before, the last one a chain's
+            for (uint8_t i = 0; i < 3; i++)
+                (*d)[m.bonesAt + i * 24 + 1] = (uint8_t)(i - 1);
+            (*d)[m.bonesAt + swings * 24] = 130;
+        }
+        for (const auto &v : m.vertices())
+            hair[v.first + 16] = none[v.first + 16] = swings;
+        assert(tuck_hair(none, {0}, {}) == 0 && none[m.vb + 16] == swings);
+        const int moved = tuck_hair(hair, {0}, collar);
+        Model after;
+        assert(moved > 0 && after.parse(hair));
+        assert(hair[m.vb + 16] == hangs && axis_r(after.position(after.vb)) < axis_r(m.position(m.vb)) - 0.1);
+        assert(bones_at(0x14d40020) == std::make_pair(16, 4) && bones_at(0x12345678).second == 0);
+    }
     { // a neck narrower than the body's neck opening: its hem goes out past the edge and under the skin, its top stays
         std::vector<uint8_t> neck = m.d;
         std::vector<Vec3> skin;
@@ -136,6 +230,17 @@ int main() {
         assert(after.parse(neck));
         const Vec3 hem = after.position(after.vb), top = after.position(after.vb + 2 * 28);
         assert(axis_r(hem) > 3.5 && hem.x < 0 && hem.y < 141 - (axis_r(hem) - 3) / 2 - 0.2 && top.y == m.position(m.vb + 2 * 28).y);
+    }
+
+    { // what lies out over the clothes at a man's throat goes under them; as high up a woman's jaw stays
+        std::vector<Vec3> clothes;
+        for (double y = 135; y < 160; y += 0.3)
+            for (double a = 0; a < 6.3; a += 0.05)
+                clothes.push_back({kAxisX + 1.2 * std::sin(a), y, kAxisZ + 1.2 * std::cos(a)});
+        Model lifted = m;
+        put<float>(lifted.d, 0x58, -4.0f); // two points at y 140, two at 150, before the neck
+        std::vector<uint8_t> man = lifted.d, woman = lifted.d;
+        assert(tuck_under(man, {0}, clothes, 0.3, kNoGraft, kMansNeck) == 4 && tuck_under(woman, {0}, clothes, 0.3, kNoGraft) == 2);
     }
 
     // graft the whole strip (cut 139) into a copy: one mesh, two boxes, a new material in model and MRL
@@ -205,16 +310,71 @@ int main() {
     for (const OutfitPair &p : kOutfitPairs)
         assert(outfit_candidate(p.character, p.costume) && outfit_candidate(p.donorCharacter, p.donorCostume) &&
                p.character != p.donorCharacter && outfit_cut(p.character, p.costume, p.donorCharacter, p.donorCostume) == p.cut);
+    // a character's own costumes: any of them, the agent's not
+    assert(outfit_own(6, 0x00, 6, 0x02) && outfit_own(1, 0x00, 1, 0x10) && outfit_own(6, 0x01, 6, 0x12) && !outfit_own(6, 0x00, 6, 0x00));
+    assert(!outfit_own(6, 0x00, 5, 0x00) && !outfit_own(7, 0x00, 7, 0x02) && !outfit_own(6, 0x00, 6, 0x07));
+    assert(outfit_any_costume(6, [](uint8_t id) { return id == 0x02; }) && !outfit_any_costume(6, [](uint8_t id) { return id == 0x07; }));
     { // a hidden part's mesh: its indices all its first vertex (nothing drawn), the row left as it is
         std::vector<uint8_t> d = model(), skin = mrl(0x11111111, "data\\chara\\pl\\pl0500\\model\\pl0590_00skin_BM");
         std::vector<uint8_t> row(d.begin() + rd<uint32_t>(d, 0x30), d.begin() + rd<uint32_t>(d, 0x30) + kRow);
-        assert(hide_meshes(d, skin, {"pl0590_20_shirts_bm"}) == 0);
-        assert(hide_meshes(d, skin, {"pl0590_00skin_bm"}) == 1);
+        assert(hide_meshes(d, skin, {{"pl0590_20_shirts_bm", {}}}) == 0);
+        assert(hide_meshes(d, skin, {{"pl0590_00skin_bm", {}}}) == 1);
         uint32_t ib = rd<uint32_t>(d, 0x38);
         for (int k = 0; k < 6; k++)
             assert(rd<uint16_t>(d, ib + k * 2) == 0);
         assert(std::equal(row.begin(), row.end(), d.begin() + rd<uint32_t>(d, 0x30)));
-        assert(hide_meshes(d, {1, 2, 3}, {"pl0590_00skin_bm"}) == -1);
+        assert(hide_meshes(d, {1, 2, 3}, {{"pl0590_00skin_bm", {}}}) == -1);
+    }
+    { // and its shadow: of a mesh no distance draws, the triangles on the hidden points alone
+        std::vector<uint8_t> d = shaded_model(), skin = mrl(0x11111111, "data\\chara\\pl\\pl0500\\model\\pl0590_00skin_BM");
+        const uint32_t at = rd<uint32_t>(d, 0x38) + 12;
+        const std::vector<uint8_t> whole = d;
+        assert(hide_meshes(d, skin, {{"pl0590_20_shirts_bm", {}}}) == 0 && d == whole);
+        assert(hide_meshes(d, skin, {{"pl0590_00skin_bm", {}}}) == 1);
+        const uint16_t want[6] = {0, 0, 0, 0, 1, 3};
+        for (int k = 0; k < 6; k++)
+            assert(rd<uint16_t>(d, at + k * 2) == want[k]);
+    }
+    { // of a map hidden in part: the triangles whose middle is there; of a mesh of it with no coordinates, those on their points
+        std::vector<uint8_t> d = shaded_model(), skin = mrl(0x11111111, "data\\chara\\pl\\pl0500\\model\\pl0590_00skin_BM");
+        const uint32_t rows = rd<uint32_t>(d, 0x30) + kRow, ib = rd<uint32_t>(d, 0x38);
+        put<uint16_t>(d, rows, 0x1020), put<uint32_t>(d, rows + 4, 0x01000000), put<uint32_t>(d, rows + 20, 0xb0983013);
+        put<uint16_t>(d, rd<uint32_t>(d, 0x34) + 3 * 28 + 20, 0x3c00); // u 1 at the last point: the second triangle's middle is at 1/3
+        auto left = [&](bool first) {
+            std::vector<uint8_t> to = d;
+            assert(hide_meshes(to, skin, {{"pl0590_00skin_bm", {"#1", [=](double u, double) { return (u < 0.1) == first; }}}}) == 1);
+            std::vector<uint16_t> out;
+            for (int k = 0; k < 12; k++)
+                out.push_back(rd<uint16_t>(to, ib + k * 2));
+            return out;
+        };
+        assert(left(true) == (std::vector<uint16_t>{0, 0, 0, 2, 1, 3, 0, 0, 0, 0, 1, 3}));
+        assert(left(false) == (std::vector<uint16_t>{0, 1, 2, 2, 2, 2, 0, 1, 2, 0, 1, 3}));
+        assert(hide_meshes(d, skin, {{"pl0590_00skin_bm", {"#1", [](double, double) { return false; }}}}) == 0);
+    }
+    { // a moved part's mesh: resized and tilted back round its middle, then up and ahead; its normals turn with it
+        std::vector<uint8_t> d = model(), skin = mrl(0x11111111, "data\\chara\\pl\\pl0500\\model\\pl0590_00skin_BM");
+        uint32_t vb = rd<uint32_t>(d, 0x34);
+        for (int k = 0; k < 4; k++)
+            for (int a = 0; a < 3; a++)
+                put<uint8_t>(d, vb + k * 28 + 8 + a, a == 1 ? 254 : 127), put<uint8_t>(d, vb + k * 28 + 12 + a, a == 0 ? 254 : 127); // up; to her left
+        const std::vector<uint8_t> before = d;
+        Placement by;
+        by.pivot[1] = 140, by.pivot[2] = -1, by.up = 2, by.ahead = 0.5, by.tilt = std::acos(-1) / 2, by.size = 1.1;
+        assert(place_meshes(d, skin, {{"pl0590_20_shirts_bm", by}}) == 0 && d == before);
+        assert(place_meshes(d, skin, {{"pl0590_00skin_bm", by}}) == 1);
+        Model m;
+        assert(m.parse(d));
+        Vec3 low = m.position(vb + 28), high = m.position(vb + 3 * 28);
+        assert(std::fabs(low.x - 2.2) < 0.002 && std::fabs(low.y - 142) < 0.002 && std::fabs(low.z + 0.5) < 0.002);
+        assert(std::fabs(high.x - 2.2) < 0.002 && std::fabs(high.y - 142) < 0.002 && std::fabs(high.z + 11.5) < 0.002); // what was above it is now behind, past the box's low corner
+        assert(d[vb + 8] == 127 && d[vb + 9] == 127 && d[vb + 10] == 0 && d[vb + 12] == 254 && d[vb + 13] == 127);
+        assert(std::equal(before.begin(), before.begin() + vb, d.begin()) && std::equal(before.begin() + rd<uint32_t>(d, 0x38), before.end(), d.begin() + rd<uint32_t>(d, 0x38)));
+        assert(rd<uint32_t>(d, vb + 16) == rd<uint32_t>(before, vb + 16) && rd<uint16_t>(d, vb + 6) == 32767);
+        d = before, by.up = 1000; // out of what the positions can say: left whole, where it was, and no reason for another to stay
+        assert(place_meshes(d, skin, {{"pl0590_00skin_bm", by}}) == 0 && d == before && place_meshes(d, {1, 2, 3}, {{"pl0590_00skin_bm", by}}) == -1);
+        put<uint32_t>(d, 0x2c, (uint32_t)d.size() - 2); // a damaged model: its materials' names past its end
+        assert(!m.parse(d) && place_meshes(d, skin, {{"pl0590_00skin_bm", by}}) == -1);
     }
     { // a mod's body archive with an extra head model first: the body is the largest player model
         std::vector<ArcEntry> e(3);
@@ -253,10 +413,12 @@ int main() {
     }
     { // a mod's Wears= line
         float cut = 0;
-        const std::string w = "Helena.Usa, Helena.Omake00:136 ,Ada.A:9, Ada.B, Leon.Usa";
+        const std::string w = "Helena.Usa, Helena.Omake00:136 ,Ada.A:9, Ada.B, Leon.Usa, Leon.Omake02";
         assert(outfit_wears(w, 1, 0x00, cut) && cut == -1 && outfit_wears(w, 1, 0x10, cut) && cut == 136);
         assert(!outfit_wears(w, 1, 0x01, cut) && !outfit_wears(w, 6, 0x00, cut)); // not named; no height on the neck
-        assert(!outfit_wears(w, 6, 0x01, cut) && !outfit_wears(w, 0, 0x00, cut) && !outfit_wears("", 1, 0x00, cut)); // no candidates
+        assert(!outfit_wears(w, 6, 0x01, cut) && !outfit_wears(w, 0, 0x12, cut) && !outfit_wears("", 1, 0x00, cut)); // no candidates
+        assert(outfit_wears(w, 0, 0x00, cut) && cut == -1); // a man's costume with cloth chains
+        assert(outfit_candidate(2, 0x01) && outfit_candidate(3, 0x01) && !outfit_candidate(3, 0x10) && outfit_candidate(4, 0x11) && !outfit_candidate(4, 0x01) && !outfit_candidate(7, 0x00));
     }
     { // a mod's head archive over another costume's: its files first, nothing of the other's lost
         auto file = [](const char *path, uint32_t type) { ArcEntry e; e.path = path, e.type = type; return e; };

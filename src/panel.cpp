@@ -3,6 +3,7 @@
 #include "shader_pack.h"
 #include "briefs.h"
 #include "figure.h"
+#include "figures.h"
 #include <cstdio>
 #include <algorithm>
 #include <cfloat>
@@ -53,6 +54,36 @@ static std::string costume_with_mod(const std::map<int, std::string> &mods, int 
 // models) are not dressed.
 // Figures: the costume each figure of the figure viewer shows, per figure and character (figures.cpp). A costume a
 // figure cannot wear (a material the figure names is not in it) is grayed out, with why on hover.
+// The viewer's idle spin: on or off, how fast, and how long after the player let go. In the Costumes tab and, while a figure is open, above the tabs.
+static void rotate_controls(const char *label) {
+    bool spin = figure_auto_rotate();
+    if (ImGui::Checkbox(label, &spin)) {
+        set_figure_auto_rotate(spin);
+        save_settings();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", T("Off: a figure stays as you turned it in the viewer.", "끄면 뷰어에서 피규어가 돌려 둔 방향 그대로 있습니다."));
+    if (!spin)
+        return;
+    float speed = figure_rotate_speed(), delay = figure_rotate_delay();
+    ImGui::PushID(label);
+    ImGui::SetNextItemWidth(fit(200));
+    bool changed = ImGui::SliderFloat(T("Rotation speed###speed", "회전 속도###speed"), &speed, figures::kSpeedMin, figures::kSpeedMax, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+    bool done = ImGui::IsItemDeactivatedAfterEdit();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", T("1.00x: as the game turns it.", "1.00x: 게임 원래 속도입니다."));
+    ImGui::SetNextItemWidth(fit(200));
+    changed |= ImGui::SliderFloat(T("Starts after###delay", "시작까지 대기###delay"), &delay, 0, figures::kDelayMax, T("%.0f s", "%.0f초"), ImGuiSliderFlags_AlwaysClamp);
+    done |= ImGui::IsItemDeactivatedAfterEdit();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", T("How long after you last turned the figure it starts to turn by itself. The game waits 10 seconds.",
+                                  "피규어에서 손을 뗀 뒤 스스로 돌기 시작할 때까지의 시간입니다. 게임 기본값은 10초입니다."));
+    ImGui::PopID();
+    if (changed)
+        set_figure_rotate(speed, delay);
+    if (done)
+        save_settings();
+}
 static void figures_section() {
     ImGui::SeparatorText(T("Figures", "피규어"));
     if (!figures_ready()) {
@@ -109,13 +140,10 @@ static void figures_section() {
     }
     ImGui::EndDisabled();
     ImGui::TextDisabled(T("Figures: %s", "피규어: %s"), figure_status().c_str());
-    bool spin = figure_auto_rotate();
-    if (ImGui::Checkbox(T("Auto-rotate figures###figspin2", "피규어 자동 회전###figspin2"), &spin)) {
-        set_figure_auto_rotate(spin);
-        save_settings();
-    }
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("%s", T("Off: a figure stays as you turned it in the viewer.", "끄면 뷰어에서 피규어가 돌려 둔 방향 그대로 있습니다."));
+    if (lower(figure_key_name(-1)) != "off" && lower(figure_key_name(1)) != "off")
+        ImGui::TextWrapped(T("With a figure open, %s and %s put on the previous and the next mod in its costume's Mod list.",
+                             "피규어가 열려 있을 때 %s 키와 %s 키로 그 의상의 이전/다음 모드를 입힙니다."), figure_key_name(-1), figure_key_name(1));
+    rotate_controls(T("Auto-rotate figures###figspin2", "피규어 자동 회전###figspin2"));
 }
 static void costumes_tab() {
     ImGui::SeparatorText(T("Campaigns and cutscenes", "캠페인과 컷신"));
@@ -198,14 +226,16 @@ static std::string costume_name(int character, uint8_t costume) {
 }
 // Figure: the outfit's bust, waist, hips, thighs and calves in percent; saved (and the body composed again) when a slider is let go.
 static figure::Figure editing;
-static int editingFor = -1;
-void figure_panel_reload() { editingFor = -1; } // a preset set the figure
-static void shape_rows(int character, uint8_t costume, const char *const *labels, const char *const *ids, int *const *values);
+static figure::Figure editingOwn; // the shape Reset goes back to, and
+static std::string editingFor;    // the [Figure] row on the sliders: another costume or mod has another
+void figure_panel_reload() { editingFor.clear(); } // a preset set the figure
+static void shape_rows(int character, uint8_t costume, const char *const *labels, const char *const *ids, int *const *values, const figure::Figure &own);
 // A folding section: the sliders and Reset; its title counts the values off 100 %.
 static void figure_rows(int character, uint8_t costume) {
-    int id = character << 8 | costume;
-    if (editingFor != id)
-        editing = figure_choice(character, costume), editingFor = id;
+    std::string key;
+    const figure::Figure own = figure_default(character, costume, &key);
+    if (editingFor != key || !(editingOwn == own))
+        editing = figure_choice(character, costume), editingFor = key, editingOwn = own;
     const char *labels[figure::kAxes] = {T("Bust", "가슴"), T("Waist", "허리"), T("Hips", "엉덩이"), T("Thighs", "허벅지"), T("Calves", "종아리")};
     static const char *const ids[figure::kAxes] = {"##bust", "##waist", "##hips", "##thighs", "##calves"};
     int *values[figure::kAxes];
@@ -216,12 +246,12 @@ static void figure_rows(int character, uint8_t costume) {
     ImGui::TableNextColumn();
     char label[64];
     snprintf(label, sizeof label, T("Body shape (%d)###shape", "체형 (%d)###shape"), changed);
-    if (!ImGui::TreeNode(label))
+    if (!open_section(label))
         return;
-    shape_rows(character, costume, labels, ids, values);
+    shape_rows(character, costume, labels, ids, values, own);
     ImGui::TreePop();
 }
-static void shape_rows(int character, uint8_t costume, const char *const *labels, const char *const *ids, int *const *values) {
+static void shape_rows(int character, uint8_t costume, const char *const *labels, const char *const *ids, int *const *values, const figure::Figure &own) {
     for (int i = 0; i < figure::kAxes; i++) {
         panel_row(labels[i]);
         ImGui::SetNextItemWidth(-1);
@@ -233,13 +263,16 @@ static void shape_rows(int character, uint8_t costume, const char *const *labels
             ImGui::SetTooltip("%s", T("Shapes the body and its clothes together. Shows on the costume worn soon after you let go.",
                                       "몸과 옷을 함께 바꿉니다. 슬라이더를 놓으면 입고 있는 의상에 곧 보입니다."));
     }
-    if (editing.plain())
+    if (editing == own) {
+        if (!own.plain())
+            panel_row(""), ImGui::TextDisabled("%s", T("This mod's own shape", "이 모드의 기본 체형"));
         return;
+    }
     panel_row("");
     if (ImGui::SmallButton(T("Reset##figure", "초기화##figure")))
-        editing = figure::Figure(), set_figure_choice(character, costume, editing);
+        editing = own, set_figure_choice(character, costume, editing);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("%s", T("Every value back to 100 %.", "모든 값을 100 %로 돌립니다."));
+        ImGui::SetTooltip("%s", own.plain() ? T("Every value back to 100 %.", "모든 값을 100 %로 돌립니다.") : T("Back to the shape this mod comes with.", "이 모드의 기본 체형으로 돌립니다."));
 }
 // Briefs: how high they sit and how wide their side straps are, for a mod that brings the steps (briefs.h).
 static void briefs_rows(int character, uint8_t costume) {
@@ -331,6 +364,115 @@ static void wear_row(int character, uint8_t costume) {
                                   "게임대로: 이야기에 따라 찢어지고 더러워집니다. 깨끗함이나 손상 단계: 모든 챕터에서 같습니다.\n"
                                   "게임이 다음에 의상을 불러올 때 보입니다."));
 }
+// ---- Choosing a costume's mod: the Mod list, and the keys for the figure viewer ----
+static std::string other_label(const std::vector<ModDonor> &others, const ModDonor &d) { // with the costume it was made for only where a mod dresses several
+    bool several = std::count_if(others.begin(), others.end(), [&](const ModDonor &o) { return o.mod == d.mod; }) > 1;
+    return several ? d.mod + " (" + costume_name(d.character, d.costume) + ")" : d.mod;
+}
+static std::string chosen_mod(int character, uint8_t id) { // as in the INI: kModOriginal, "(shuffle)" or a mod
+    const std::map<int, std::string> selection = mod_choices();
+    auto it = selection.find(character << 8 | id);
+    return it == selection.end() ? kModOriginal : it->second;
+}
+// A mod's own stockings come with it and go with it, unless others are worn or they were changed.
+static void dress_legs(int character, uint8_t id, const std::string &name) {
+    int donor;
+    uint8_t donorCostume;
+    std::string from;
+    if (!outfit_choice(character, id, donor, donorCostume, &from) || from.empty())
+        from = chosen_mod(character, id);
+    StockingLook look = stocking_look(character, id), own;
+    bool changed = false;
+    const std::vector<Variant> variants = mod_variants();
+    for (const Variant &v : variants)
+        if (v.name == from && look.on && stocking_parse(v.look, own) && stocking_format(own) == stocking_format(look))
+            look.on = false, changed = true;
+    for (const Variant &v : variants)
+        if (v.name == name && !look.on && stocking_parse(v.look, own) && own.on)
+            look = own, changed = true;
+    if (!changed)
+        return;
+    set_stocking_look(character, id, look);
+    stockings_panel_reload();
+    parts_changed();
+}
+// `bare`: a game costume worn as an outfit goes too (it would hide the mod).
+static void choose_mod(int character, uint8_t id, const std::string &name, bool bare = false) {
+    int donor;
+    uint8_t donorCostume;
+    std::string worn;
+    dress_legs(character, id, name);
+    if (outfit_choice(character, id, donor, donorCostume, &worn) && (bare || !worn.empty()))
+        set_outfit_choice(character, id, -1, 0);
+    set_mod_selection(character, id, name);
+    save_settings();
+    figure_viewer_reload(character, id); // a mod that changes more than textures shows on an open figure when it loads again
+    rebuild_redirects();
+}
+static void choose_other(int character, uint8_t id, const ModDonor &m) {
+    dress_legs(character, id, m.mod);
+    if (chosen_mod(character, id) != kModOriginal) // the outfit replaces the body; the costume's own mod would only add its sets
+        set_mod_selection(character, id, "");
+    set_outfit_choice(character, id, m.character, m.costume, m.mod);
+    rebuild_redirects();
+}
+static std::string noteText; // what the keys chose, shown for a moment (render thread)
+static DWORD noteAt;
+static const DWORD kNoteTime = 2500;
+// The entry before or after the one worn in the Mod list (without "(shuffle)"), for the costume the open figure shows:
+// the panel's when the figure wears it, else its first. Nothing without an open figure.
+void step_figure_mod(int step) {
+    uiKorean = want_korean(); // the panel may not have been opened yet
+    const auto shown = figure_open_worn();
+    if (shown.empty())
+        return;
+    int c = shown[0].first;
+    uint8_t id = shown[0].second;
+    for (const auto &w : shown)
+        if (w.first == panelCharacter && w.second == kCharacterInfo[w.first].costumes[panelCostume].id)
+            c = w.first, id = w.second;
+    std::vector<std::string> own{kModOriginal};
+    for (const Variant &v : mod_variants())
+        if (variant_covers(v, c, id))
+            own.push_back(v.name);
+    const std::vector<ModDonor> others = outfit_mod_donors(c, id);
+    int donor = -1;
+    uint8_t donorCostume = 0;
+    std::string worn;
+    size_t at = 0;
+    if (outfit_choice(c, id, donor, donorCostume, &worn) && !worn.empty()) {
+        for (size_t i = 0; i < others.size(); i++)
+            if (others[i].mod == worn && others[i].character == donor && others[i].costume == donorCostume)
+                at = own.size() + i;
+    } else {
+        const std::map<int, std::string> drawn = mod_selection(); // a shuffle's: the one it drew
+        auto it = drawn.find(c << 8 | id);
+        at = it == drawn.end() ? 0 : (size_t)(std::find(own.begin(), own.end(), it->second) - own.begin()) % own.size();
+    }
+    const size_t count = own.size() + others.size(), next = step_choice(at, count, step);
+    noteText = costume_name(c, id) + ": ";
+    noteAt = GetTickCount();
+    if (count < 2) {
+        noteText += T("no other mod", "다른 모드 없음");
+        return;
+    }
+    if (next < own.size())
+        choose_mod(c, id, next ? own[next] : "", true);
+    else
+        choose_other(c, id, others[next - own.size()]);
+    noteText += (!next ? T("original", "원본") : next < own.size() ? own[next] : other_label(others, others[next - own.size()])) +
+                "  (" + std::to_string(next + 1) + "/" + std::to_string(count) + ")";
+}
+bool note_showing() { return !noteText.empty() && GetTickCount() - noteAt < kNoteTime; }
+void draw_note() {
+    const ImVec2 screen = ImGui::GetIO().DisplaySize;
+    ImGui::SetNextWindowPos(ImVec2(screen.x / 2, screen.y * 0.9f), ImGuiCond_Always, ImVec2(0.5f, 1));
+    ImGui::SetNextWindowBgAlpha(0.75f);
+    if (ImGui::Begin("##modnote", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
+                                               ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav))
+        ImGui::TextUnformatted(noteText.c_str());
+    ImGui::End();
+}
 static void wardrobe_tab() {
     if (panelCharacter < 0) { // the choice of the last session
         std::string ch = ini_get("Panel", "Character"), co = ini_get("Panel", "Costume");
@@ -391,39 +533,10 @@ static void wardrobe_tab() {
     uint8_t wornCostume = 0;
     std::string wornMod;
     bool worn = outfit_choice(panelCharacter, id, wornDonor, wornCostume, &wornMod) && !wornMod.empty();
-    auto other_label = [&](const ModDonor &d) { // with the costume it was made for only where a mod dresses several
-        bool several = std::count_if(others.begin(), others.end(), [&](const ModDonor &o) { return o.mod == d.mod; }) > 1;
-        return several ? d.mod + " (" + costume_name(d.character, d.costume) + ")" : d.mod;
-    };
     if (worn)
-        shown = other_label({wornDonor, wornCostume, wornMod});
-    // a mod's own stockings come with it and go with it, unless others are worn or they were changed
-    auto dress_legs = [&](const std::string &name) {
-        StockingLook look = stocking_look(panelCharacter, id), own;
-        const std::string from = worn ? wornMod : current;
-        bool changed = false;
-        for (const Variant &v : variants)
-            if (v.name == from && look.on && stocking_parse(v.look, own) && stocking_format(own) == stocking_format(look))
-                look.on = false, changed = true;
-        for (const Variant &v : variants)
-            if (v.name == name && !look.on && stocking_parse(v.look, own) && own.on)
-                look = own, changed = true;
-        if (!changed)
-            return;
-        set_stocking_look(panelCharacter, id, look);
-        stockings_panel_reload();
-        parts_changed();
-    };
-    auto choose = [&](const std::string &name) {
-        dress_legs(name);
-        if (worn)
-            set_outfit_choice(panelCharacter, id, -1, 0);
-        set_mod_selection(panelCharacter, id, name);
-        save_settings();
-        figure_viewer_reload(); // a mod that changes more than textures shows on an open figure when it loads again
-        rebuild_redirects();
-    };
+        shown = other_label(others, {wornDonor, wornCostume, wornMod});
     ImGui::SetNextItemWidth(-(button_width(T("Rescan", "다시 찾기")) + ImGui::GetStyle().ItemSpacing.x));
+    tall_list();
     if (ImGui::BeginCombo("##variant", shown.c_str())) {
         bool shuffling = current == kModShuffle;
         // while shuffling, a box before each entry says whether the shuffle draws it (RE5: untick to leave it out)
@@ -438,12 +551,13 @@ static void wardrobe_tab() {
                 ImGui::SameLine();
             }
             if (ImGui::Selectable(label, current == name && !worn) && (current != name || worn))
-                choose(name == kModOriginal ? "" : name);
+                choose_mod(panelCharacter, id, name == kModOriginal ? "" : name);
+            show_chosen(current == name && !worn);
             ImGui::PopID();
         };
         entry(kModOriginal, T("original", "원본"));
         if (covering > 0 && ImGui::Selectable(kModShuffle, shuffling) && !shuffling)
-            choose(kModShuffle);
+            choose_mod(panelCharacter, id, kModShuffle);
         if (covering > 0 && ImGui::IsItemHovered())
             ImGui::SetTooltip("%s", T("Another of the ticked entries at every load of the costume.", "의상을 불러올 때마다 체크한 항목 가운데 하나를 고릅니다."));
         for (const Variant &v : variants)
@@ -453,13 +567,9 @@ static void wardrobe_tab() {
             ImGui::Separator();
         for (const ModDonor &m : others) {
             bool is = worn && wornMod == m.mod && wornDonor == m.character && wornCostume == m.costume;
-            if (ImGui::Selectable((other_label(m) + "##other" + std::to_string(m.character << 8 | m.costume)).c_str(), is) && !is) {
-                dress_legs(m.mod);
-                if (current != kModOriginal) // the outfit replaces the body; the costume's own mod would only add its sets
-                    set_mod_selection(panelCharacter, id, "");
-                set_outfit_choice(panelCharacter, id, m.character, m.costume, m.mod);
-                rebuild_redirects();
-            }
+            if (ImGui::Selectable((other_label(others, m) + "##other" + std::to_string(m.character << 8 | m.costume)).c_str(), is) && !is)
+                choose_other(panelCharacter, id, m);
+            show_chosen(is);
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("%s", T("A mod made for another costume: worn as this costume's outfit (its head, hands and voice stay).",
                                           "다른 의상용 모드입니다. 이 의상의 옷으로 입습니다(머리, 손, 목소리는 그대로)."));
@@ -489,6 +599,8 @@ static void settings_tab() {
     ImGui::Text("%s", kVersion);
     language_row();
     ImGui::Separator();
+    ImGui::TextDisabled(T("Figure viewer: previous mod %s, next mod %s ([Keys] PreviousModKey, NextModKey)", "피규어 화면: 이전 모드 %s, 다음 모드 %s ([Keys] PreviousModKey, NextModKey)"),
+                        figure_key_name(-1), figure_key_name(1));
     ImGui::TextDisabled(T("Panel key: %s ([Keys] PanelKey in RE6.Wardrobe.ini). Log: RE6.Wardrobe.log", "패널 키: %s (RE6.Wardrobe.ini의 [Keys] PanelKey). 로그: RE6.Wardrobe.log"), panel_key_name());
     ImGui::Separator();
     bool tone = tone_enabled();
@@ -521,12 +633,16 @@ static void settings_tab() {
         parts_changed();
     }
     if (cache_used_mb() >= 0)
-        ImGui::Text(T("Cache in use: %d MB", "현재 캐시 용량: %d MB"), cache_used_mb());
+        ImGui::TextWrapped(T("Cache: %d MB, of which %d MB are for the costumes chosen now", "현재 캐시 용량: %d MB (지금 고른 의상용 %d MB 포함)"), cache_used_mb(), cache_chosen_mb());
     if (ImGui::Button(T("Clear cache", "캐시 비우기")))
         parts_clear_cache();
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("%s", T("Deletes the composed archives in Wardrobe\\_cache the game is not using; they are made again when needed.",
-                                  "게임이 쓰지 않는 Wardrobe\\_cache의 합성 파일을 지웁니다. 필요하면 다시 만듭니다."));
+        ImGui::SetTooltip("%s", T("Deletes the files in Wardrobe\\_cache that no choice needs now; just used ones go two minutes later.\n"
+                                  "The files of every costume with an Outfit, colors, stockings or a body shape stay, worn or not, also over the limit.\n"
+                                  "To free those, take the choice off costumes you do not wear.",
+                                  "지금 고른 의상에 필요 없는 Wardrobe\\_cache의 파일을 지웁니다. 방금 쓴 파일은 2분 뒤에 지웁니다.\n"
+                                  "옷, 색, 스타킹, 체형을 바꿔 둔 의상의 파일은 입고 있지 않아도, 한도를 넘어도 남습니다.\n"
+                                  "그 용량을 줄이려면 입지 않는 의상의 선택을 원래대로 돌리세요."));
     ImGui::Separator();
     if (!story_shaders_missing())
         ImGui::TextUnformatted(T("Ultimate Shader Pack: found (story costumes available).", "Ultimate Shader Pack: 있음 (스토리 의상 사용 가능)."));
@@ -606,15 +722,26 @@ static bool figure_bar() {
             }
     }
     ImGui::SameLine();
-    bool spin = figure_auto_rotate();
-    if (ImGui::Checkbox(T("Auto-rotate###figspin", "자동 회전###figspin"), &spin)) {
-        set_figure_auto_rotate(spin);
-        save_settings();
-    }
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("%s", T("Off: the figure stays as you turned it.", "끄면 피규어가 돌려 둔 방향 그대로 있습니다."));
+    rotate_controls(T("Auto-rotate###figspin", "자동 회전###figspin"));
     ImGui::Separator();
     return edit;
+}
+
+// The panel's last line: how far the parts worker is with a change of any kind (a mod, an outfit, colors, stockings).
+static void last_line() {
+    const char *step;
+    float done;
+    if (!parts_progress(step, done)) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled(T("%s closes the panel.", "%s로 닫기"), panel_key_name());
+        return;
+    }
+    const std::string name = step;
+    if (uiKorean)
+        step = name == "Painting" ? "색 입히는 중" : name == "Saving for later loads" ? "다음 로드용으로 저장 중" : "준비 중";
+    char overlay[64];
+    snprintf(overlay, sizeof overlay, "%s %d%%", step, (int)(done * 100));
+    ImGui::ProgressBar(done, ImVec2(-FLT_MIN, 0), overlay);
 }
 
 void draw_panel() {
@@ -622,8 +749,10 @@ void draw_panel() {
     ImGui::SetNextWindowSize(ImVec2(520, 440), ImGuiCond_FirstUseEver);
     char title[64];
     snprintf(title, sizeof title, "RE6 Wardrobe (%s)###wardrobe", panel_key_name());
-    if (!ImGui::Begin(title, nullptr, ImGuiWindowFlags_NoCollapse))
+    if (!ImGui::Begin(title, nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
         return ImGui::End();
+    const float body = std::max(1.0f, ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.y * 2);
+    ImGui::BeginChild("body", ImVec2(0, body)); // scrolls; the last line stays
     bool toWardrobe = figure_bar();
     if (ImGui::BeginTabBar("tabs")) {
         if (ImGui::BeginTabItem(T("Wardrobe###wardrobe", "옷장###wardrobe"), nullptr, toWardrobe ? ImGuiTabItemFlags_SetSelected : 0)) {
@@ -650,7 +779,11 @@ void draw_panel() {
                                                "체형, 파츠, 틴트, 프리셋, 스타킹, 텍스처만 바꾸는 모드는 지금 입은 의상에 바로 보입니다. 다른 모드, 옷, 손상, 스토리 의상은 다음 로드부터 보입니다.")
                                            : T("Changes show the next time the game loads the costume (checkpoint, continue or chapter).",
                                                "바꾼 것은 게임이 다음에 의상을 불러올 때 보입니다 (체크포인트, 이어하기, 챕터)."));
-    ImGui::TextDisabled(T("%s closes the panel.", "%s로 닫기"), panel_key_name());
     ImGui::PopTextWrapPos();
+    const float content = ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y;
+    ImGui::EndChild();
+    ImGui::Separator();
+    last_line();
+    grow_window(ImGui::GetWindowHeight() - body + content);
     ImGui::End();
 }

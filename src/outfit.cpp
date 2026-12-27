@@ -14,18 +14,18 @@ static CRITICAL_SECTION outfitLock; // composed, shapedFrom, status
 static std::map<std::string, std::wstring> composed; // lower-case body archive -> composed file
 static std::map<std::string, std::wstring> shapedFrom; // a shaped own body in `composed` -> the mod's file it is made of (empty: the game's)
 static std::string status = "none chosen";
-static const char *const kOutfitVersion = "o24|"; // part of every cache name: a new compose makes new files
+static const char *const kOutfitVersion = "o25|"; // part of every cache name: a new compose makes new files
 static struct LockInit {
     LockInit() { InitializeCriticalSection(&outfitLock); }
 } lockInit;
 
-// The donors a costume may wear: the checked pairs.
+// The donors listed for a costume: the character's other costumes and the checked pairs.
 std::vector<std::pair<int, uint8_t>> outfit_donors(int character, uint8_t costume) {
     std::vector<std::pair<int, uint8_t>> out;
     for (int c = 0; c < kCharacters; c++)
         for (int i = 0; i < kCharacterInfo[c].costumeCount; i++) {
             uint8_t id = kCharacterInfo[c].costumes[i].id;
-            if (outfit_pair(character, costume, c, id))
+            if (outfit_own(character, costume, c, id) || outfit_pair(character, costume, c, id))
                 out.emplace_back(c, id);
         }
     return out;
@@ -68,12 +68,18 @@ static std::string mod_wears(const std::string &variant) {
             return v.wears;
     return {};
 }
-// The woman whose figure a mod says it is made on, or -1.
+static bool mod_tucks_hair(const std::string &variant) {
+    for (const Variant &v : mod_variants())
+        if (v.name == variant)
+            return v.tuckHair;
+    return false;
+}
+// The character whose figure a mod says it is made on, or -1.
 static int mod_body(const std::string &variant) {
     for (const Variant &v : mod_variants())
         if (v.name == variant)
             for (int c = 0; c < kCharacters && !v.body.empty(); c++)
-                if (lower(kCharacterInfo[c].key) == v.body && fit::woman(c) >= 0)
+                if (lower(kCharacterInfo[c].key) == v.body && fit::model_of(c))
                     return c;
     return -1;
 }
@@ -84,7 +90,8 @@ float outfit_worn_cut(int character, uint8_t costume, int donor, uint8_t donorCo
         return outfit_cut(character, costume, donor, donorCostume);
     return outfit_wears(mod_wears(mod), character, costume, cut) ? cut : -1;
 }
-// The chosen donor, or false; a choice no longer allowed counts as none. `mod`: the donor's costume mod (empty: the game's).
+// The chosen donor, or false; a choice no longer allowed counts as none. Another character's clothes are allowed when
+// any costume of this one may wear them (a shared preset), though only the checked ones are listed. `mod`: the donor's costume mod (empty: the game's).
 bool outfit_choice(int character, uint8_t costume, int &donor, uint8_t &donorCostume, std::string *mod) {
     std::string value = ini_get("Outfit", outfit_format(character, costume)), from = outfit_mod_of(value);
     if (!outfit_parse(value, donor, donorCostume))
@@ -94,13 +101,12 @@ bool outfit_choice(int character, uint8_t costume, int &donor, uint8_t &donorCos
     if (!from.empty()) {
         float cut;
         bool fits = donor == character ? donorCostume != costume
-                                       : outfit_candidate(donor, donorCostume) && outfit_wears(mod_wears(from), character, costume, cut);
+                                       : outfit_candidate(donor, donorCostume) &&
+                                             outfit_any_costume(character, [&, wears = mod_wears(from)](uint8_t id) { return outfit_wears(wears, character, id, cut); });
         return fits && !mod_file(from, body_archive(donor, donorCostume)).empty();
     }
-    for (const auto &d : outfit_donors(character, costume))
-        if (d.first == donor && d.second == donorCostume)
-            return true;
-    return false;
+    return outfit_own(character, costume, donor, donorCostume) ||
+           outfit_any_costume(character, [&](uint8_t id) { return outfit_pair(character, id, donor, donorCostume) != nullptr; });
 }
 bool outfit_from_mod(int character, uint8_t costume) {
     int donor;
@@ -117,6 +123,14 @@ static std::string worn_mod(int character, uint8_t costume, int &donor, uint8_t 
     const auto worn = mod_selection();
     auto it = worn.find(character << 8 | costume);
     return it == worn.end() ? std::string() : it->second;
+}
+bool outfit_on_man(int character, uint8_t costume) {
+    int donor;
+    uint8_t donorCostume;
+    std::string over;
+    if (fit::woman(character) >= 0 || (outfit_choice(character, costume, donor, donorCostume, &over) && over.empty()))
+        return false; // another costume of the game's is worn over the mod
+    return mod_body(worn_mod(character, costume, donor, donorCostume)) == fit::kJake;
 }
 // The folder of the worn mod's body archive, where its parts.ini and stockings.ini lie; empty: no mod worn.
 std::wstring worn_mod_folder(int character, uint8_t costume) {
@@ -185,24 +199,68 @@ void set_outfit_choice(int character, uint8_t costume, int donor, uint8_t donorC
     std::string v = donor < 0 ? std::string() : outfit_format(donor, donorCostume) + (mod.empty() ? "" : "@" + mod);
     ini_put("Outfit", outfit_format(character, costume), v.empty() ? nullptr : &v);
     save_settings();
-    figure_viewer_reload();
+    figure_viewer_reload(character, costume);
     parts_changed();
 }
-// The figure chosen for a costume's outfit ([Figure] "Sherry.Omake00=110,95,100"), plain when none.
+// The mod whose clothes a costume shows; empty: the game's, or another costume of the game's is worn over the mod.
+static std::string seen_mod(int character, uint8_t costume) {
+    int donor;
+    uint8_t donorCostume;
+    std::string mod = worn_mod(character, costume, donor, donorCostume), over;
+    return outfit_choice(character, costume, donor, donorCostume, &over) && over.empty() ? std::string() : mod;
+}
+// The hair color the worn mod brings (modinfo.ini Hair=), as a row of the Hair part; empty: none.
+// ponytail: Ada and Carla share one hair map, so where both are on the stage Carla's hair follows Ada's; a map of her own would need her heads composed.
+std::string outfit_hair(int character, uint8_t costume) {
+    const std::string mod = seen_mod(character, costume);
+    if (!mod.empty())
+        for (const Variant &v : mod_variants())
+            if (v.name == mod && !v.hair.empty())
+                return "on " + v.hair;
+    return {};
+}
+figure::Figure figure_default(int character, uint8_t costume, std::string *key) {
+    std::string mod = seen_mod(character, costume);
+    figure::Figure own;
+    for (const Variant &v : mod_variants())
+        if (v.name == mod && figure::shapeable(character))
+            own = figure::brought(v.figure);
+    std::replace(mod.begin(), mod.end(), '=', '-'); // the INI's keys end at the first '='
+    if (key)
+        *key = outfit_format(character, costume) + (own.plain() ? "" : " @ " + mod);
+    return own;
+}
+// The figure chosen for a costume's outfit ([Figure] "Sherry.Omake00=110,95,100"), the mod's own or plain when none.
 figure::Figure figure_choice(int character, uint8_t costume) {
-    figure::Figure f;
-    figure::parse(ini_get("Figure", outfit_format(character, costume)), f);
+    std::string key;
+    figure::Figure f = figure_default(character, costume, &key);
+    figure::parse(ini_get("Figure", key), f);
     return f;
 }
+void put_figure_choice(int character, uint8_t costume, const figure::Figure &f) {
+    std::string key, v = figure::format(f);
+    const bool own = figure_default(character, costume, &key) == f;
+    ini_put("Figure", key, own ? nullptr : &v);
+}
 void set_figure_choice(int character, uint8_t costume, const figure::Figure &f) {
-    std::string v = figure::format(f);
-    ini_put("Figure", outfit_format(character, costume), f.plain() ? nullptr : &v);
+    put_figure_choice(character, costume, f);
     save_settings();
     parts_shape_changed();
 }
+// A set whose hands' materials the worn costume borrows: the owner's outfit put its gloves' there, which that costume's
+// hands do not have (a checkerboard: Jake and Sherry in Snow, an outfit on Europe, 2026-12-29). It is served the set made
+// for its own outfit, kept under this name, or the game's.
+static std::string worn_name(const std::string &file) {
+    if (file.compare(0, 6, "upltex"))
+        return file;
+    const int character = parse_archive(file).character;
+    const uint8_t worn = worn_in_campaign(character);
+    return borrows_hands(character, worn, file) ? file + "@" + std::to_string(worn) : file;
+}
 std::wstring outfit_serve(const std::string &file, const std::wstring &modFile) {
+    const std::string name = worn_name(file);
     EnterCriticalSection(&outfitLock);
-    auto hit = composed.find(file);
+    auto hit = composed.find(name);
     auto from = shapedFrom.find(file); // another mod chosen or drawn since: its body as it is until composed
     std::wstring out = hit == composed.end() || (from != shapedFrom.end() && from->second != modFile) ? std::wstring() : hit->second;
     LeaveCriticalSection(&outfitLock);
@@ -210,8 +268,13 @@ std::wstring outfit_serve(const std::string &file, const std::wstring &modFile) 
 }
 std::map<std::string, std::wstring> outfit_files() {
     EnterCriticalSection(&outfitLock);
-    std::map<std::string, std::wstring> out = composed;
+    std::map<std::string, std::wstring> all = composed, out;
     LeaveCriticalSection(&outfitLock);
+    for (const auto &kv : all) { // each set as outfit_serve gives it
+        const std::string file = kv.first.substr(0, kv.first.find('@'));
+        if (worn_name(file) == kv.first)
+            out[file] = kv.second;
+    }
     return out;
 }
 std::string outfit_status() {
@@ -254,7 +317,7 @@ struct PairFiles {
             path = game_file(file);
         if (path.empty())
             return -1;
-        auto f = std::make_unique<File>(open_unhooked(path, false));
+        auto f = std::make_unique<File>(open_unhooked(path, false), path);
         auto t = std::make_unique<std::vector<ArcEntry>>();
         uint64_t size;
         if (!f->ok() || !read_table(*f, *t, size))
@@ -288,6 +351,10 @@ struct PairFiles {
             if (t >= 0 && outfit::holds_variant(*tables[(size_t)t], outfit::body_path(*tables[0])))
                 src.receiverSets.emplace_back(name, t);
         }
+        const ArchiveName wearer = parse_archive(recv);
+        for (const std::string &name : src.hands.empty() ? std::vector<std::string>() : borrowed_hand_sets(wearer.character, wearer.costume))
+            if (int t = open(name); t >= 0)
+                src.receiverSets.emplace_back(name, t);
         for (const std::string &name : outfit::set_archive_names(*tables[1])) {
             int t = open(name, true);
             if (t >= 0 && outfit::holds_variant(*tables[(size_t)t], outfit::body_path(*tables[1])))
@@ -383,7 +450,7 @@ static bool compose_outfit(PairFiles &pf, const std::string &head, double cut, b
         note += "; figure " + figure::format(shape);
     }
     int tucked = 0;
-    if (!outfit::plan_tuck_head(plan, pf.src, unpack, head, why, &tucked, pf.src.acHead >= 0 ? accessory_head(head) : "", cut, tuck))
+    if (!outfit::plan_tuck_head(plan, pf.src, unpack, head, why, &tucked, pf.src.acHead >= 0 ? accessory_head(head) : "", cut, tuck, fit::neck_of(fits.first, fits.second)))
         return false;
     note += "; head: " + std::to_string(tucked) + " vertices tucked";
     return outfit::plan_alias_textures(plan, pf.src, unpack, tag, heads, why) && outfit::plan_complete_sets(plan, pf.src, unpack, why) &&
@@ -403,19 +470,12 @@ static bool write_plan_files(PairFiles &pf, outfit::Plan &plan, const std::map<s
             return why = "an unexpected archive " + archive.first, false;
         if (!fit::tone_entries(archive.second, fits, unpack, skin))
             return why = "the skin's map cannot be read", false;
-        std::wstring tmp = t->second + L".tmp";
-        bool okay;
-        {
-            File out(open_unhooked(tmp, true));
-            okay = out.ok() && outfit::write_plan(
-                                   archive.second, pf.src,
-                                   [&](int source, size_t at, size_t n, std::vector<uint8_t> &b) { return pf.files[(size_t)source]->read(at, n, b); },
-                                   [&](const uint8_t *p, size_t n) { return out.write(p, n); });
-        }
-        if (!okay || !MoveFileExW(tmp.c_str(), t->second.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-            DeleteFileW(tmp.c_str());
+        ArcWriter out(t->second);
+        if (!outfit::write_plan(archive.second, pf.src,
+                                [&](int source, size_t at, size_t n, std::vector<uint8_t> &b) { return out.copy(*pf.files[(size_t)source], at, n, b); },
+                                [&](const uint8_t *p, size_t n) { return out.write(p, n); }) ||
+            !out.finish())
             return why = "the cache file could not be written (disk full?)", false;
-        }
         archive.second.clear();
     }
     return true;
@@ -435,17 +495,24 @@ static bool compose_cached(const std::string &file, const std::string &donorFile
             log_line(("Outfit: " + name + ": a game archive is missing").c_str());
             return false;
         }
+        pf.src.tuckHair = !head.empty() && !donorMod.empty() && mod_tucks_hair(donorMod);
         pf.src.fromMod = !donorMod.empty() && file.substr(0, 5) != donorFile.substr(0, 5); // uPlNN: another character's
         std::string key = std::string(kOutfitVersion) + std::to_string((int)(cut * 10)) + (tuck ? "" : "|t0") + (chest > 0 ? "|c" + std::to_string((int)(chest * 10)) : "") + "|" + tag;
         if (!shape.plain()) // the plain figure keeps the names composed before figures
             key += "|f" + std::string(figure::kFieldVersion) + figure::format(shape);
         if (fits.first != fits.second)
             key += "|w6" + std::to_string(fits.first) + "," + std::to_string(fits.second);
+        if (fits.first == fit::kJake)
+            key += "|m1"; // his head under the clothes
+        if (!head.empty())
+            key += "|s1"; // the chest's chain fitted to the wearer's joints (outfit::fit_chains)
+        if (pf.src.tuckHair)
+            key += "|h1";
         for (float tone : fits.neck) // the hands' too: they open no head
             key += "," + std::to_string((int)std::lround(tone * 1000));
         const std::wstring skin = skin_file(fits);
         if (!skin.empty())
-            key += "|k" + file_identity(skin);
+            key += "|k2" + file_identity(skin);
         key += pf.wear_briefs(1, look);
         for (const std::wstring &p : pf.paths)
             key += "|" + file_identity(p);
@@ -466,7 +533,7 @@ static bool compose_cached(const std::string &file, const std::string &donorFile
         bool cached = true;
         for (const auto &kv : names) {
             targets[kv.first] = cache_folder() + L"\\" + wide(kv.second.substr(0, kv.second.size() - 4) + ".outfit." + hex + ".arc");
-            cached = cached && GetFileAttributesW(targets[kv.first].c_str()) != INVALID_FILE_ATTRIBUTES;
+            cached = cached && cache_ready(targets[kv.first]);
         }
         if (cached) {
             for (const auto &kv : targets)
@@ -479,8 +546,10 @@ static bool compose_cached(const std::string &file, const std::string &donorFile
             }
             log_line(("Outfit: " + name + " composed (" + std::to_string(targets.size()) + " archives)" + note).c_str());
         }
+        const ArchiveName wearer = parse_archive(file);
         for (const auto &kv : targets) {
-            next[names[kv.first]] = kv.second;
+            const std::string &made = names[kv.first];
+            next[borrows_hands(wearer.character, wearer.costume, made) ? made + "@" + std::to_string(wearer.costume) : made] = kv.second;
             inUse.insert(kv.second);
         }
         return true;
@@ -516,7 +585,7 @@ static bool shape_cached(int c, uint8_t id, const std::wstring &garmentPath, std
         char hex[16];
         snprintf(hex, sizeof hex, "%08x", h);
         std::wstring target = cache_folder() + L"\\" + wide(file.substr(0, file.size() - 4) + ".outfit." + hex + ".arc");
-        if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (cache_ready(target)) {
             touch(target);
         } else {
             std::vector<uint8_t> packed;

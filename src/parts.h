@@ -3,6 +3,7 @@
 // "pants"; tools/re6_parts.py names whole-map parts with it), costume_archives lists the files a costume loads, and an
 // archive's painted textures (dxt.h) are packed again into a cache file named after everything that went into it.
 #pragma once
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <functional>
@@ -86,6 +87,28 @@ static const TextureSetRow kTextureSetRows[] = {
     {3, 0, 0, 0x0f}, {3, 1, 0, 0x08}, {4, 0, 0, 0x0f}, {4, 1, 0, 0x08}, {4, 2, 2, 0x0f}, {4, 3, 0, 0x0e}, {5, 0, 0, 0x0f},
     {5, 1, 0, 0x08}, {5, 2, 2, 0x0f}, {5, 3, 0, 0x0e}, {6, 0, 0, 0x0f}, {6, 2, 0, 0x08},
 };
+// Another costume's sets a costume takes its hands' materials from (Snow: Europe's; Helena Debola: her first).
+// The row's mask has a bit per model of the costume (give_variant_material): 0 body, 1 and 2 hands, 3 head.
+inline std::vector<std::string> borrowed_hand_sets(int character, int costume) {
+    std::vector<std::string> out;
+    for (const TextureSetRow &r : kTextureSetRows)
+        for (int n = 0; n < 4 && r.character == character && r.costume == costume && r.set != costume && r.mask & 6; n++) {
+            char name[24];
+            snprintf(name, sizeof name, "upltex%02d%d0_%d.arc", character, r.set, n);
+            out.push_back(name);
+        }
+    return out;
+}
+inline bool borrows_hands(int character, int costume, const std::string &file) {
+    const std::vector<std::string> sets = borrowed_hand_sets(character, costume);
+    return std::find(sets.begin(), sets.end(), file) != sets.end();
+}
+// The state of wear to use when the stage asks for `state`: the game picks it by the stage alone, and Leon's and Helena's
+// China stages (701, 702, 706, 771, 773) ask for 3, which only their China sets (digit 1) have. A missing set stops the
+// game ("Failed open file ... uPlTex0100_3.arc"). Every stage and set checked 2026-12-24: no other pair is missing.
+inline int existing_state(int character, int set, int state) {
+    return character <= 1 && set == 0 && state > 2 ? 2 : state;
+}
 struct CostumeArchive {
     std::string file;
     bool borrowed; // another costume's texture set
@@ -143,34 +166,98 @@ struct TexturePaint {
     std::function<bool(LegCoords &)> bodyMap;
     StockingMap map = StockingMap::Color; // a specular map: the stocking's gloss; a normal map: its relief
     std::string key;
-    std::set<std::string> hide; // a model entry: the color maps whose meshes are hidden (outfit::hide_meshes)
+    outfit::Hidden hide;        // a model entry: the color maps whose meshes are hidden (outfit::hide_meshes)
+    outfit::Places move;        // and those whose meshes are moved (outfit::place_meshes)
     size_t hideMrl = 0;         // with the MRL entry of the same path beside it
     std::shared_ptr<const std::vector<uint8_t>> mrl; // or, that one a stub (a costume with texture sets), a set's MRL
-    bool any() const { return tinted || !layers.empty() || (legs && stocking) || (bodyMap && body) || !hide.empty(); }
+    bool remakes_model() const { return !hide.empty() || !move.empty(); }
+    bool any() const { return tinted || !layers.empty() || (legs && stocking) || (bodyMap && body) || remakes_model(); }
 };
-// The color maps (lower-case file names) of the parts hidden (a part with Hide=1, hidden in its state).
-inline std::set<std::string> hidden_maps(const std::vector<PartDef> &defs, const std::vector<PartState> &states) {
-    std::set<std::string> out;
-    for (size_t i = 0; i < defs.size() && i < states.size(); i++)
-        if (defs[i].hideable && states[i].hidden)
-            for (const PartTexture &t : defs[i].textures)
-                out.insert(lower(t.path.substr(t.path.find_last_of('\\') + 1)));
+typedef std::function<std::shared_ptr<const LabelMask>(const std::string &file)> MaskOf;
+// Where on a map one of these labels is; all of it when a part has no mask, or one that does not read.
+inline outfit::HiddenArea hidden_area(const std::vector<PartTexture> &labels, const MaskOf &mask_of) {
+    outfit::HiddenArea out;
+    std::vector<std::pair<std::shared_ptr<const LabelMask>, int>> at;
+    for (const PartTexture &t : labels) {
+        at.emplace_back(t.mask.empty() || !mask_of ? nullptr : mask_of(t.mask), t.label);
+        if (!at.back().first)
+            return outfit::HiddenArea();
+        out.key += "#" + std::to_string(mask_hash(*at.back().first)) + "." + std::to_string(t.label);
+    }
+    out.at = [at](double u, double v) {
+        const int fine = 1 << 14; // of a map's width; it repeats beyond its edges
+        const int x = (int)((u - std::floor(u)) * fine), y = (int)((v - std::floor(v)) * fine);
+        return std::any_of(at.begin(), at.end(), [&](const auto &a) { return a.first->at(x, y, fine, fine) == a.second; });
+    };
     return out;
 }
-// The plan's entries for hidden maps: each player model (not the effect models) with its MRL beside it (the same path) gets them. A stub MRL (a
+// The color maps (lower-case file names) of the parts hidden: a hideable part's, hidden in its state. Those of the body's meshes, or of the head's:
+// there one that covers what is not whole goes only while something else is seen in its place. Of a map that another part which could be hidden
+// still shows, the hidden ones' labels alone.
+inline outfit::Hidden hidden_maps(const std::vector<PartDef> &defs, const std::vector<PartState> &states, bool head = false, const MaskOf &mask_of = {}) {
+    outfit::Hidden out;
+    std::map<std::string, std::vector<PartTexture>> gone;
+    std::set<std::string> kept;
+    bool seen = false;
+    for (size_t i = 0; i < defs.size() && i < states.size(); i++)
+        seen = seen || (defs[i].movable && !defs[i].textures.empty() && !states[i].hidden);
+    for (size_t i = 0; i < defs.size() && i < states.size(); i++)
+        if (defs[i].onHead == head && (defs[i].hideable || head))
+            for (const PartTexture &t : defs[i].textures) {
+                const std::string map = lower(t.path.substr(t.path.find_last_of('\\') + 1));
+                if (defs[i].hideable && states[i].hidden && (seen || !defs[i].covers))
+                    gone[map].push_back(t);
+                else
+                    kept.insert(map);
+            }
+    for (const auto &g : gone)
+        out[g.first] = kept.count(g.first) ? hidden_area(g.second, mask_of) : outfit::HiddenArea();
+    return out;
+}
+// The color maps of the parts moved on this wearer ("Helena.Usa": part_place), and where to. Of two parts with one map the
+// first with a place to go moves it.
+inline outfit::Places moved_maps(const std::vector<PartDef> &defs, const std::vector<PartState> &states, const std::string &wearer) {
+    outfit::Places out;
+    for (size_t i = 0; i < defs.size() && i < states.size(); i++) {
+        const PartPlace p = part_place(defs[i], states[i], wearer);
+        outfit::Placement to;
+        std::copy(defs[i].pivot, defs[i].pivot + 3, to.pivot);
+        to.up = p.up, to.ahead = p.ahead, to.tilt = p.tilt * std::acos(-1.0) / 180, to.size = p.size / 100.0;
+        for (const PartTexture &t : defs[i].textures)
+            if (!p.none())
+                out.emplace(lower(t.path.substr(t.path.find_last_of('\\') + 1)), to);
+    }
+    return out;
+}
+// Names what is hidden, and a place, in the cache and to the loaded model.
+inline std::string hidden_key(const outfit::Hidden &maps) {
+    std::string key;
+    for (const auto &m : maps)
+        key += ":" + m.first + m.second.key;
+    return key;
+}
+inline std::string places_key(const outfit::Places &places) {
+    std::string key;
+    char text[160];
+    for (const auto &p : places) {
+        const outfit::Placement &t = p.second;
+        snprintf(text, sizeof text, ":%.3f,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f", t.pivot[0], t.pivot[1], t.pivot[2], t.up, t.ahead, t.tilt, t.size);
+        key += "place:" + p.first + text;
+    }
+    return key;
+}
+// The plan's entries for hidden and moved maps: each player model (not the effect models) with its MRL beside it (the same path) gets them. A stub MRL (a
 // costume with texture sets keeps its materials there) takes `setMrl`, one of its own sets' MRLs (the same materials).
-inline void hide_plan(const std::vector<ArcEntry> &entries, const std::set<std::string> &maps, std::map<size_t, TexturePaint> &plan,
-                      std::shared_ptr<const std::vector<uint8_t>> setMrl = nullptr) {
-    if (maps.empty())
+inline void hide_plan(const std::vector<ArcEntry> &entries, const outfit::Hidden &maps, std::map<size_t, TexturePaint> &plan,
+                      std::shared_ptr<const std::vector<uint8_t>> setMrl = nullptr, const outfit::Places &places = {}) {
+    if (maps.empty() && places.empty())
         return;
-    std::string key = "hide";
-    for (const std::string &m : maps)
-        key += ":" + m;
+    const std::string key = (maps.empty() ? "" : "hide" + hidden_key(maps)) + places_key(places);
     for (size_t i = 0; i < entries.size(); i++)
         for (size_t j = 0; entries[i].type == kModelType && entries[i].path.find("\\model\\pl") != std::string::npos && j < entries.size(); j++)
             if (entries[j].type == outfit::kMrlType && lower(entries[j].path) == lower(entries[i].path)) {
                 TexturePaint &p = plan[i];
-                p.hide = maps, p.hideMrl = j, p.key = key;
+                p.hide = maps, p.move = places, p.hideMrl = j, p.key = key;
                 p.mrl = entries[j].size <= 0x20 ? setMrl : nullptr;
                 break;
             }
@@ -194,15 +281,17 @@ inline bool paint_texture(std::vector<uint8_t> &file, const TexturePaint &p) {
     }
     return true;
 }
-// One planned entry made: a model with meshes hidden, else a painted texture. False when it does not read.
+// One planned entry made: a model with meshes moved or hidden, else a painted texture. False when it does not read.
 template <typename Unpack>
 inline bool make_entry(const std::vector<ArcEntry> &entries, size_t at, const TexturePaint &p, Unpack unpack, std::vector<uint8_t> &out) {
-    if (p.hide.empty())
+    if (!p.remakes_model())
         return unpack(entries[at], out) && paint_texture(out, p);
     std::vector<uint8_t> mrl;
     if (!unpack(entries[at], out) || (p.mrl ? (mrl = *p.mrl, false) : !unpack(entries[p.hideMrl], mrl)))
         return false;
-    outfit::hide_meshes(out, mrl, p.hide); // a model it does not read stays as it is
+    if (!p.move.empty())
+        outfit::place_meshes(out, mrl, p.move); // before they are hidden; a model it does not read stays as it is
+    outfit::hide_meshes(out, mrl, p.hide);
     return true;
 }
 // The painted textures of a plan (entry index -> paint), packed again (stored zlib). `unpack(entry, out)` gets an

@@ -365,7 +365,7 @@ static bool look_controls(UiStocking &s, const StockingData &data) {
     }
     if (!l.cut.empty()) {
         row("Band details");
-        if (ImGui::TreeNode("##details")) {
+        if (open_section("##details")) {
             changed |= cut_details(l, data);
             row("Band colors");
             if (ImGui::Checkbox("##parts", &l.partColors))
@@ -391,8 +391,19 @@ static bool look_controls(UiStocking &s, const StockingData &data) {
 
 void stockings_draw(int character, uint8_t costume, bool fit) {
     const StockingData *data = stocking_data(character, costume);
-    if (!data)
+    if (!data) {
+        if (fit && stockings_left_out() && stocking_look(character, costume).on) { // an outfit's own (panel.cpp dress_legs): why its legs are bare
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(T("Stockings", "스타킹"));
+            ImGui::TableNextColumn();
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.75f, 0.3f, 1));
+            ImGui::TextWrapped("%s", T("Not shown: this look has stockings, which the NoStockings file leaves out. Install the main RE6 Wardrobe file to see them.",
+                                       "보이지 않음: 이 모습에는 스타킹이 있지만 NoStockings 파일에는 스타킹이 빠져 있습니다. RE6 Wardrobe 본 파일을 설치하면 보입니다."));
+            ImGui::PopStyleColor();
+        }
         return;
+    }
     int id = character << 8 | costume;
     auto it = shownLooks.find(id);
     if (it == shownLooks.end())
@@ -401,15 +412,13 @@ void stockings_draw(int character, uint8_t costume, bool fit) {
     ImGui::PushID("stockings");
     ImGui::TableNextRow();
     ImGui::TableNextColumn();
-    bool open = ImGui::TreeNode(s.look.on && fit ? T("Stockings (on)###stockings", "스타킹 (입음)###stockings") : T("Stockings###stockings", "스타킹###stockings"));
+    bool open = open_section(s.look.on && fit ? T("Stockings (on)###stockings", "스타킹 (입음)###stockings") : T("Stockings###stockings", "스타킹###stockings"));
     bool reset = false;
     if (ImGui::BeginPopupContextItem("reset")) {
         reset = ImGui::MenuItem(T("Reset", "초기화"));
         ImGui::EndPopup();
     }
     ImGui::TableNextColumn();
-    const char *step;
-    float done;
     bool apply = false;
     if (!fit)
         ImGui::TextDisabled("%s", T("Not with this costume mod.", "이 의상 모드에는 입힐 수 없습니다."));
@@ -420,10 +429,6 @@ void stockings_draw(int character, uint8_t costume, bool fit) {
         ImGui::SameLine();
         if (ImGui::SmallButton(T("Undo###undo", "되돌리기###undo")))
             s.look = stocking_look(character, costume), s.dirty = false;
-    } else if (parts_progress(step, done)) { // RE5's "Generating stockings" bar, without blocking the panel
-        char overlay[48];
-        snprintf(overlay, sizeof overlay, "%s %d%%", step, (int)(done * 100));
-        ImGui::ProgressBar(done, ImVec2(-FLT_MIN, 0), overlay);
     }
     if (reset)
         s.look = StockingLook(), s.look.stretch = kStretchNew, s.dirty = true;

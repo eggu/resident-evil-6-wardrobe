@@ -1,5 +1,6 @@
 // The Wardrobe tab's Parts and Tint sections (RE5 Wardrobe's parts_draw and tints_draw): a row per part with its
-// switch, color and opacity, a right click on its name to reset it; a group row folds its members away and gives them
+// switch, color and opacity, a right click on its name to reset it, the parts of a kind under one heading (part_data.h
+// part_kind); a group row folds its members away and gives them
 // what was changed on it; the skin group only while the costume is the game's own (a mod's skin is its own). Tint: one
 // texture of the costume at a time, a color filter, a brightness and an opacity. Every change is saved when the mouse
 // is let go, and the worker composes again.
@@ -20,6 +21,7 @@ static std::map<int, std::vector<UiPart>> shown; // render thread: costume -> pa
 static void saved_changed() {
     save_settings();
     parts_changed();
+    shown.clear(); // a reset gives back what the worn mod brings
 }
 static std::string section_of(int character, uint8_t costume) {
     const CostumeInfo *info = find_costume(character, costume);
@@ -27,25 +29,26 @@ static std::string section_of(int character, uint8_t costume) {
 }
 // The panel's copy of a costume's states, read from the INI (again after a preset is applied: parts_panel_reload).
 static std::vector<UiPart> &ui_parts(int character, uint8_t costume, const std::vector<PartDef> &defs) {
-    static std::map<int, const std::vector<PartDef> *> listOf; // the list the rows were made for (an outfit's changes)
+    static std::map<int, std::pair<const std::vector<PartDef> *, std::string>> listOf; // the list and the mod's hair the rows were made for (an outfit's change)
+    const auto now = std::make_pair(&defs, section_of(character, costume) + outfit_hair(character, costume));
     auto it = shown.find(character << 8 | costume);
-    if (it != shown.end() && it->second.size() == defs.size() && listOf[character << 8 | costume] == &defs)
+    if (it != shown.end() && it->second.size() == defs.size() && listOf[character << 8 | costume] == now)
         return it->second;
-    listOf[character << 8 | costume] = &defs;
+    listOf[character << 8 | costume] = now;
     std::vector<UiPart> list;
     std::vector<PartState> states = part_states(character, costume);
     for (size_t i = 0; i < defs.size(); i++)
-        list.push_back(UiPart{i < states.size() ? states[i] : PartState(), defs[i].textures.empty(), false});
+        list.push_back(UiPart{i < states.size() ? states[i] : part_default(defs[i]), defs[i].textures.empty(), false});
     return shown[character << 8 | costume] = list;
 }
 void parts_panel_reload() { shown.clear(); }
 
 static void save_part(const std::string &section, const PartDef &d, UiPart &p) {
     p.dirty = false;
-    std::string value = part_state_format(p.state.on, p.state.rgb, p.state.opacity, p.state.hidden);
+    std::string value = part_state_format(p.state.on, p.state.rgb, p.state.opacity, p.state.hidden, p.state.place);
     ini_put(section, d.name, &value);
 }
-enum { kChangedOn = 1, kChangedColor = 2, kChangedOpacity = 4 };
+enum { kChangedOn = 1, kChangedColor = 2, kChangedOpacity = 4, kChangedHidden = 8, kChangedPlace = 16 };
 // A part's switch, color and opacity; puts what was changed on the part and says which.
 static int part_controls(UiPart &p) {
     bool isOn = p.state.on;
@@ -67,10 +70,9 @@ static int part_controls(UiPart &p) {
     }
     return changed;
 }
-// Back to the texture as loaded: off, the default color, full opacity, and no saved row of its own.
+// Back to how it is with no row (part_default), and no saved row of its own.
 static void reset_part(const std::string &section, const PartDef &d, UiPart &p) {
-    p.state = PartState(), p.dirty = false;
-    memcpy(p.state.rgb, d.color, sizeof p.state.rgb);
+    p.state = part_default(d), p.dirty = false;
     std::string off = part_reset_row(d, ini_rows(section)); // under a group with a row: an "off" row, else its row comes back
     ini_put(section, d.name, off.empty() ? nullptr : &off);
 }
@@ -82,37 +84,74 @@ static bool reset_menu() {
     }
     return reset;
 }
-static bool part_row(const std::string &section, const PartDef &d, UiPart &p) {
+// Where a part with Move= sits, off its place on this wearer: 0 is where the costume puts it.
+static bool place_controls(UiPart &p) {
+    if (!ImGui::TreeNode(T("Position###place", "위치 조정###place")))
+        return false;
+    bool moved = false;
+    PartPlace &at = p.state.place;
+    auto slider = [&](const char *id, float &v, float middle, float range, const char *format, float step) {
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::SliderFloat(id, &v, middle - range, middle + range, format, ImGuiSliderFlags_AlwaysClamp))
+            v = std::round(v / step) * step, v = v == 0 ? 0 : v, moved = true; // as the INI keeps it, no minus zero
+    };
+    slider("##up", at.up, 0, kPlaceShift, T("up %+.1f cm", "위 %+.1f cm"), 0.1f);
+    slider("##ahead", at.ahead, 0, kPlaceShift, T("forward %+.1f cm", "앞 %+.1f cm"), 0.1f);
+    slider("##tilt", at.tilt, 0, kPlaceTilt, T("tilt back %+.0f deg", "뒤로 기울기 %+.0f도"), 1);
+    slider("##size", at.size, 100, kPlaceSize, T("size %.0f%%", "크기 %.0f%%"), 1);
+    if (!at.none() && ImGui::SmallButton(T("Back to its place", "원래 위치로")))
+        at = PartPlace(), moved = true;
+    ImGui::TreePop();
+    p.dirty = p.dirty || moved;
+    return moved;
+}
+// What parts.ini lets be done to the part's meshes: Hide=1 (a top, a scarf, a weapon...: not drawn, what is under it shows), Move=. Says which was.
+static int mesh_controls(const PartDef &d, UiPart &p) {
+    int changed = 0;
+    if (d.hideable) {
+        if (ImGui::Checkbox(T("Hide", "숨기기"), &p.state.hidden))
+            p.dirty = true, changed = kChangedHidden;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", d.covers ? T("Takes this part off the model, while the outfit's own is shown in its place.", "의상의 모자가 보이는 동안 이 부위를 모델에서 뺍니다.")
+                                             : T("Takes this part off the model.", "이 부위를 모델에서 뺍니다."));
+    }
+    return changed | (d.movable && place_controls(p) ? kChangedPlace : 0);
+}
+static bool part_row(const std::string &section, const PartDef &d, UiPart &p, bool mesh = true, bool own = false) { // mesh: its group's row does not hide or move it; own: as the worn mod brings it
     bool saved = false;
     ImGui::PushID(d.name.c_str());
     ImGui::TableNextRow();
     ImGui::TableNextColumn();
     ImGui::AlignTextToFramePadding();
-    ImGui::Selectable(tr(d.name.c_str()), false); // a label that takes a right click
-    if (reset_menu())
+    ImGui::Selectable(d.name.c_str(), false); // a label that takes a right click
+    if (reset_menu()) {
+        const PartState was = p.state;
         reset_part(section, d, p), saved = true;
+        p.state.hidden = mesh ? p.state.hidden : was.hidden, p.state.place = mesh ? p.state.place : was.place;
+        if (!mesh && (was.hidden != d.away || !was.place.none())) // its group's row says these
+            save_part(section, d, p);
+    }
     ImGui::TableNextColumn();
     ImGui::SetNextItemWidth(-FLT_MIN);
     part_controls(p);
-    if (d.hideable) { // parts.ini Hide=1 (a top, a scarf, a weapon...): its meshes not drawn (what is under it shows)
-        if (ImGui::Checkbox(T("Hide", "숨기기"), &p.state.hidden))
-            p.dirty = true;
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", T("Takes this part off the model.", "이 부위를 모델에서 뺍니다."));
-    }
+    if (mesh)
+        mesh_controls(d, p);
+    if (own)
+        ImGui::TextDisabled("%s", T("This mod's own color", "이 모드의 기본 색"));
     if (p.dirty && !ImGui::IsAnyMouseDown()) // a drag ended, a picker closed: save once
         save_part(section, d, p), saved = true;
     ImGui::PopID();
     return saved;
 }
-// A group: its switch, color or opacity goes to every member, only the value that was changed.
+// A group: its switch, color or opacity goes to every member, only the value that was changed; with Hide= or Move= of its own (a hat and what
+// is on it) its row does that for the member that has them.
 static bool group_rows(const std::string &section, const std::vector<PartDef> &defs, std::vector<UiPart> &parts, size_t g) {
     bool saved = false;
     ImGui::PushID(defs[g].name.c_str());
     ImGui::TableNextRow();
     ImGui::TableNextColumn();
     ImGui::AlignTextToFramePadding();
-    bool open = ImGui::TreeNode((std::string(tr(defs[g].name.c_str())) + "###" + defs[g].name).c_str());
+    bool open = open_section((defs[g].name + "###" + defs[g].name).c_str());
     if (reset_menu()) {
         reset_part(section, defs[g], parts[g]), saved = true;
         for (size_t m = 0; m < defs.size(); m++)
@@ -121,7 +160,11 @@ static bool group_rows(const std::string &section, const std::vector<PartDef> &d
     }
     ImGui::TableNextColumn();
     ImGui::SetNextItemWidth(-FLT_MIN);
+    for (size_t m = 0; m < defs.size(); m++) // as it was left on the member's own row
+        if (defs[m].group == defs[g].name && defs[m].hideable)
+            parts[g].state.hidden = defs[g].hideable && parts[m].state.hidden, parts[g].state.place = defs[g].movable ? parts[m].state.place : PartPlace();
     int changed = part_controls(parts[g]);
+    changed |= mesh_controls(defs[g], parts[g]);
     for (size_t m = 0; m < defs.size(); m++)
         if (defs[m].group == defs[g].name && changed) {
             PartState &s = parts[m].state, &from = parts[g].state;
@@ -131,6 +174,10 @@ static bool group_rows(const std::string &section, const std::vector<PartDef> &d
                 memcpy(s.rgb, from.rgb, sizeof s.rgb);
             if (changed & kChangedOpacity)
                 s.opacity = from.opacity;
+            if (changed & kChangedHidden && defs[m].hideable)
+                s.hidden = from.hidden;
+            if (changed & kChangedPlace && defs[m].movable)
+                s.place = from.place;
             parts[m].dirty = true;
         }
     if (parts[g].dirty && !ImGui::IsAnyMouseDown())
@@ -138,7 +185,7 @@ static bool group_rows(const std::string &section, const std::vector<PartDef> &d
     if (open) {
         for (size_t m = 0; m < defs.size(); m++)
             if (defs[m].group == defs[g].name)
-                saved = part_row(section, defs[m], parts[m]) || saved;
+                saved = part_row(section, defs[m], parts[m], !defs[g].hideable) || saved;
         ImGui::TreePop();
     }
     for (size_t m = 0; m < defs.size(); m++) // members of a folded group still save what the group gave them
@@ -148,6 +195,15 @@ static bool group_rows(const std::string &section, const std::vector<PartDef> &d
     return saved;
 }
 static bool skin_def(const PartDef &d) { return d.group == kSkinGroup || d.name == kSkinGroup; }
+
+// The heading over the parts of one kind, open until folded; how many of them were changed.
+static bool kind_heading(const char *name, int changed) {
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::AlignTextToFramePadding();
+    const std::string label = tr(name) + (changed ? " (" + std::to_string(changed) + ")" : std::string()) + "###" + name;
+    return ImGui::TreeNodeEx(label.c_str(), ImGuiTreeNodeFlags_DefaultOpen);
+}
 
 void parts_draw(int character, uint8_t costume, bool original) {
     const std::vector<PartDef> *defs = part_defs(character, costume);
@@ -163,7 +219,7 @@ void parts_draw(int character, uint8_t costume, bool original) {
         on += parts[i].state.on && !parts[i].group && (original || !skin_def((*defs)[i]));
     char label[64];
     snprintf(label, sizeof label, T("Parts (%d)###parts", "파츠 (%d)###parts"), on);
-    bool open = ImGui::TreeNode(label);
+    bool open = open_section(label);
     ImGui::TableNextColumn();
     bool saved = false;
     if (open) {
@@ -173,21 +229,39 @@ void parts_draw(int character, uint8_t costume, bool original) {
         flow(button_width(T("Reset all###all", "모두 초기화###all")));
         if (ImGui::SmallButton(T("Reset all###all", "모두 초기화###all"))) {
             for (size_t i = 0; i < defs->size(); i++)
-                parts[i].state = PartState(), memcpy(parts[i].state.rgb, (*defs)[i].color, sizeof parts[i].state.rgb), parts[i].dirty = false;
+                parts[i].state = part_default((*defs)[i]), parts[i].dirty = false;
             ini_replace(section, {});
             saved = true;
         }
-        for (size_t i = 0; i < defs->size(); i++) {
-            const PartDef &d = (*defs)[i];
-            if (skin_def(d) && !original)
+        auto mods_own = [&](size_t i) { return (*defs)[i].name == kHairPart && parts[i].state.on && ini_get(section, kHairPart).empty(); }; // the worn mod's color, no change of the player's
+        auto is_changed = [&](size_t i) {
+            const PartState &s = parts[i].state;
+            return (s.on && !mods_own(i)) || s.hidden != (*defs)[i].away || !s.place.none();
+        };
+        for (int kind = 0; kind < kPartKinds; kind++) {
+            std::vector<size_t> rows;
+            int changed = 0;
+            for (size_t i = 0; i < defs->size(); i++) {
+                const PartDef &d = (*defs)[i];
+                if ((skin_def(d) && !original) || part_kind(d.name) != kind)
+                    continue;
+                bool grouped = false; // a member is drawn under its group
+                for (const UiPart &g : parts)
+                    grouped = grouped || (g.group && (*defs)[&g - parts.data()].name == d.group);
+                if (grouped)
+                    continue;
+                bool any = !parts[i].group && is_changed(i);
+                for (size_t m = 0; parts[i].group && m < defs->size(); m++)
+                    any = any || ((*defs)[m].group == d.name && is_changed(m));
+                rows.push_back(i), changed += any;
+            }
+            const bool heading = rows.size() > 1; // one alone needs none
+            if (heading && !kind_heading(kPartKindNames[kind], changed))
                 continue;
-            bool grouped = false; // a member is drawn under its group
-            for (const UiPart &g : parts)
-                grouped = grouped || (g.group && (*defs)[&g - parts.data()].name == d.group);
-            if (parts[i].group)
-                saved = group_rows(section, *defs, parts, i) || saved;
-            else if (!grouped)
-                saved = part_row(section, d, parts[i]) || saved;
+            for (size_t i : rows)
+                saved = (parts[i].group ? group_rows(section, *defs, parts, i) : part_row(section, (*defs)[i], parts[i], true, mods_own(i))) || saved;
+            if (heading)
+                ImGui::TreePop();
         }
         ImGui::TreePop();
     }
@@ -219,7 +293,7 @@ static std::string parts_of(int character, uint8_t costume, const std::string &t
         for (const PartDef &d : *defs)
             for (const PartTexture &t : d.textures)
                 if (lower(t.path) == lower(texture) && out.find(d.name) == std::string::npos)
-                    out += (out.empty() ? "" : ", ") + std::string(tr(d.name.c_str()));
+                    out += (out.empty() ? "" : ", ") + d.name;
     if (!out.empty())
         out[0] = (char)toupper((unsigned char)out[0]);
     return out;
@@ -235,7 +309,7 @@ void tints_draw(int character, uint8_t costume) {
     ImGui::TableNextColumn();
     char label[64];
     snprintf(label, sizeof label, T("Tint (%d)###tint", "틴트 (%d)###tint"), (int)rows.size());
-    bool open = ImGui::TreeNode(label);
+    bool open = open_section(label);
     ImGui::TableNextColumn();
     std::vector<std::string> textures = open ? costume_textures(character, costume) : std::vector<std::string>();
     for (const auto &r : rows) // a map tinted before stays listed, so it can be reset

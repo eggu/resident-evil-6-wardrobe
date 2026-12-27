@@ -20,7 +20,7 @@ import zlib
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 from scipy import ndimage
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -32,7 +32,7 @@ MASK_MAX = 512  # masks are sampled by UV: this resolution serves every size of 
 
 
 # Parts the panel can hide (Hide=1: their meshes taken off the model). Each checked in renders: what is under them is
-# modeled whole (no hole), and the part is on the body archive's model (head-archive parts are not hidden).
+# modeled whole (no hole), and the part is on the body archive's model.
 HIDEABLE = {
     ('Ada', 'A'): {'accessories'},
     ('Ada', 'Carla'): {'stole', 'dress under'},
@@ -52,6 +52,21 @@ HIDEABLE = {
     ('Sherry', 'Monitor'): {'shirts'},
     ('Sherry', 'Omake00'): {'pants', 'holster'},
     ('Sherry', 'Omake01'): {'pants', 'holster'},
+}
+# What a costume has on the head, on the head archives' models: 'head', whole hair and face under it; 'face', the same, and worn with a hat too
+# (glasses, an eye patch), so no outfit's hat takes it off; 'cover', not whole (Leon's forelock is
+# cut off under his hat), so only another hat takes its place. Piers's goggles are on the map of his helmet: neither.
+ON_HEAD = {
+    ('Ada', 'Omake00'): {'flower': 'head'},
+    ('Ada', 'Omake01'): {'flower': 'head'},
+    ('Helena', 'Omake00'): {'cap': 'head'},
+    ('Helena', 'Omake01'): {'cap': 'head'},
+    ('Jake', 'Omake00'): {'sunglasses': 'face', 'glass': 'face', 'glassblend': 'face'},
+    ('Jake', 'Omake01'): {'sunglasses': 'face', 'glass': 'face', 'glassblend': 'face'},
+    ('Leon', 'Omake00'): {'hat': 'cover', 'eye patch': 'face'},
+    ('Leon', 'Omake01'): {'hat': 'cover', 'eye patch': 'face'},
+    ('Sherry', 'Omake00'): {'headband': 'head'},
+    ('Sherry', 'Omake01'): {'headband': 'head'},
 }
 
 
@@ -225,9 +240,16 @@ def build_costume(c, character, costume, out):
         for k, tris in c.groups[path].items():
             for tri in tris:
                 for i, mem in enumerate(members):
-                    if i != spot and mem[1](k, tri[1]):
+                    if i != spot and (mem[1](*np.mean(tri[0], axis=0)) if getattr(mem[1], 'by_place', False) else mem[1](k, tri[1])):
                         keyed[i][1].append(tri)
                         break
+        drawn = [mem for mem, (_, tris) in zip(members, keyed) if tris]
+        if spot is None and split.get('fill', True) and len(drawn) == 1:  # one garment's after all: its whole map
+            name = drawn[0][0]
+            p = part(name, drawn[0][2] if len(drawn[0]) > 2 else group, old if name == GROUPS.get(key, ('', ''))[1] else '')
+            p['textures'].append(path)
+            p['where'].append((rgb, np.ones(rgb.shape[:2], bool)))
+            continue
         labels = label_mask(None, keyed, mask_size(size) if spot is None else size, split.get('fill', True))
         if spot is not None:  # at the map's own size: it is small
             labels[skin_spot(rgb)] = spot + 1
@@ -238,13 +260,14 @@ def build_costume(c, character, costume, out):
         for i, mem in enumerate(members):
             if not keyed[i][1] and i != spot:
                 print(f'  {base}: {mem[0]} has no triangles')
+                continue
             p = part(mem[0], mem[2] if len(mem) > 2 else group, old if mem[0] == GROUPS.get(key, ('', ''))[1] else '')
             p['textures'].append(f'{path} {mask_file} {i + 1}')
             p['where'].append((rgb, full == i + 1))
     if not parts:
         return []
     folder.mkdir(parents=True, exist_ok=True)
-    written = set()
+    written, on_head = set(), ON_HEAD.get((character, costume), {})
     for name, p in parts.items():
         g = p['group']
         if g and g not in written and g not in parts:
@@ -252,6 +275,8 @@ def build_costume(c, character, costume, out):
             lines += [f'[{g}]', '; a group: its color goes to every member without a row of its own', 'Default=128,128,128']
             if group_alias.get(g):
                 lines.append(f'Alias={group_alias[g]}')
+            if g in on_head:
+                lines.append(f'Hide={on_head[g]}')
         px = np.concatenate([r[w] for r, w in p['where']])
         color = tuple(int(v) for v in np.median(px, axis=0)) if len(px) else (128, 128, 128)
         lines.append(f'[{name}]')
@@ -262,6 +287,8 @@ def build_costume(c, character, costume, out):
         lines.append('Default=%d,%d,%d' % color)
         if name in HIDEABLE.get((character, costume), ()):
             lines.append('Hide=1')
+        elif name in on_head:
+            lines.append(f'Hide={on_head[name]}')
         lines += [f'Texture={t}' for t in p['textures']]
     (folder / 'parts.ini').write_text('\r\n'.join(lines) + '\r\n')
     return [n for n in parts]

@@ -4,6 +4,7 @@
 //   1. the draw's words are hashed (0x10f82a0) and looked up in the loaded packages (0x10f8620);
 //   2. on a miss the words are rebuilt with the generic light words (920d5000 5dbdd000 31c2c000 -> 91801000 31c2c000
 //      31c2c000) and the 64-bit key is looked up again (0x10f8710); most misses end here (2-2: 63c25fb3 -> 9c61560a);
+//      a draw with no light of its own (one lit by the light buffer of a dark stage) is not looked up again;
 //   3. only then the fallback technique (argument 6) is taken.
 // Here a step-2 miss is answered with a made row when the loaded packages have its parts: the same words in another
 // vertex format (the donor: 2-2's shirt piece, d4d934b6) and a pair of rows that differ only in that format (2-2:
@@ -20,6 +21,7 @@
 #include "wardrobe.h"
 #include "resolve.h"
 #include "shader_key.h"
+#include "shader_join.h"
 #include "MinHook.h"
 
 static const unsigned kSlots = 0xa3104, kSlotCount = 6, kRowWords = 9;
@@ -112,7 +114,8 @@ struct Answer {
     const uint32_t *row;  // made, or null
     uint32_t format;      // the words' first
     unsigned formats;     // how many formats were known then: a new one may bring a donor and its pairs
-    bool newSwap = false; // null, and a swap into its format was learned since: looked at again, without the pairs
+    bool less = false;    // cloth without its swing or its maps: looked at again as a null one, a better row may come
+    bool newSwap = false; // null or less, and a swap into its format was learned since: looked at again, without the pairs
 };
 static std::map<std::pair<uint32_t, uint32_t>, Answer> answers; // lock: by (lo, hi)
 static uintptr_t answeredSlots[kSlotCount];           // lock
@@ -227,8 +230,8 @@ static void learn_swap(uint32_t from, uint32_t to, const uint32_t *pa, const uin
             return;
     if (swaps.size() < 4096) {
         swaps.push_back(w);
-        for (auto &a : answers) // misses answered null are looked at again: a swap serves the words of its own format only
-            a.second.newSwap = a.second.newSwap || (!a.second.row && a.second.format == to);
+        for (auto &a : answers) // misses answered null or with less are looked at again: a swap serves the words of its own format only
+            a.second.newSwap = a.second.newSwap || ((!a.second.row || a.second.less) && a.second.format == to);
     }
 }
 // Swaps learned from the game's own lookups too: words found in their format and in another one (each key once).
@@ -381,6 +384,66 @@ static const uint32_t *without_words(void *self, const std::vector<uint32_t> &wo
         }
     return nullptr;
 }
+// Cloth. A package has rows only for what its own costumes are: cloth that swings or keeps still, whose material names a weave, a ball (a picture
+// of the light by where cloth faces), both or neither, each in some formats. Ours is often another of these, and had the flat fallback. But the two
+// shaders of a row do not depend on each other: the vertex shader's side is the same whatever maps the material names, the pixel shader's whatever
+// the format and the swing. So a row is joined from any two that fit (equal to the packages' own wherever they have it).
+// A dark stage draws cloth twice: into a buffer of the light (PS_DeferredLighting_GBufferPass), then lit by that buffer (225b6000). Cloth needs its
+// row in both: missing from the first, it takes the light of what is behind it (S0101: white cuffs that glowed as the floor behind them).
+static bool lists_of(const uint32_t *row, RowLists &out) {
+    const uint32_t *entries = (const uint32_t *)(uintptr_t)row[1], *resources = (const uint32_t *)(uintptr_t)row[7];
+    const unsigned v = entry_count(row[2]), p = entry_count(row[3]);
+    if (!row[8] || row[8] > 256 || !readable(entries, (v + p) * 4) || !readable(resources, row[8] * 4))
+        return false;
+    out = RowLists{{entries, entries + v}, {entries + v, entries + v + p}, {resources, resources + row[8]}, row[2], row[3]};
+    return true;
+}
+static uint32_t kept_list(const std::vector<uint32_t> &a, const std::vector<uint32_t> &b = {}) { // kept, as the made rows
+    uint32_t *list = new uint32_t[a.size() + b.size()];
+    std::copy(b.begin(), b.end(), std::copy(a.begin(), a.end(), list));
+    return (uint32_t)(uintptr_t)list;
+}
+// A row for cloth: of its own swing, or kept still; with its own maps, else with none. `less`: it lacks one of them.
+static const uint32_t *cloth_row(void *self, const std::vector<uint32_t> &words, bool still, std::string &how, bool pairs, bool &less) {
+    ClothKind own;
+    if (!cloth_kind(words, own) || (still && !own.swing))
+        return nullptr;
+    const unsigned swing = still ? 0 : own.swing;
+    const std::string stiff = still ? ", without its swing" : "";
+    std::string made;
+    const uint32_t *vertex = nullptr;
+    unsigned maps = 0; // of the vertex shader's row
+    for (unsigned m = 0; m < 4 && !vertex; m++)
+        vertex = loaded(self, cloth_words(words, {swing, m})), maps = m;
+    if (!vertex && (still || own.maps)) // else it is the words themselves: find64 makes that row next
+        vertex = make_row(self, cloth_words(words, {swing, maps = 0}), made, pairs), made = "; vertex side: " + made;
+    RowLists a, b, both;
+    if (!vertex || !lists_of(vertex, a))
+        return nullptr;
+    for (unsigned wanted : {own.maps, 0u}) {
+        const std::string left = stiff + (wanted != own.maps ? ", without its maps" : "") + made;
+        less = still || wanted != own.maps;
+        if (wanted == maps)
+            return how = "cloth" + left, vertex;
+        for (unsigned f = 0, formats = formatCount.load() + 2; f < formats; f++) // its own, the one most cloth that swings is in, those learned
+            for (unsigned i = 0; i < 12; i++) { // each way to swing, by the mesh's own skinning and by the others
+                const unsigned s = i % 3;
+                const uint32_t format = f == 0 ? words[0] : f == 1 ? 0x64593000 : formatWords[f - 2].load();
+                const std::vector<uint32_t> same = cloth_words(words, {s, wanted});
+                const uint32_t *pixel = loaded_as(self, format, i < 3 ? same : skinned(same, kSkinnings[i / 3 - 1]));
+                if (!pixel || pixel[0] != vertex[0] || !lists_of(pixel, b) || !join_lists(a, b, both))
+                    continue;
+                uint32_t *row = new uint32_t[16]; // kept, as above
+                memcpy(row, vertex, kRowWords * 4);
+                row[1] = kept_list(both.vertex, both.pixel), row[3] = pixel[3], row[5] = pixel[5];
+                row[7] = kept_list(both.resources), row[8] = (uint32_t)both.resources.size();
+                char text[96];
+                snprintf(text, sizeof text, "joined with the pixel shader of %s cloth in format %08x", s ? "swinging" : "still", format);
+                return how = text + left, row;
+            }
+    }
+    return nullptr;
+}
 static void refresh(const void *self) { // lock held: other packages, all over again (swaps hold the unloaded ones' shaders)
     if (slots_changed(self))
         answers.clear(), swaps.clear(), probed.clear(), hits.clear(), waiting.clear(), generation++;
@@ -402,10 +465,15 @@ static void *THISCALL find64(void *self, uint32_t lo, uint32_t hi) {
     auto hit = answers.find({lo, hi});
     // The pair search is the long one, and its answer stays the same for the same packages and formats.
     const bool pairs = hit == answers.end() || hit->second.formats != formatCount.load();
-    if (hit == answers.end() || (!hit->second.row && (pairs || hit->second.newSwap))) {
+    if (hit == answers.end() || ((!hit->second.row || hit->second.less) && (pairs || hit->second.newSwap))) {
         std::vector<uint32_t> words(lastWords, lastWords + lastCount);
         std::string how;
-        const uint32_t *row = make_row(self, words, how, pairs);
+        bool less = false;
+        const uint32_t *row = cloth_row(self, words, false, how, pairs, less);
+        if (!row)
+            less = false, row = make_row(self, words, how, pairs);
+        if (!row)
+            row = cloth_row(self, words, true, how, pairs, less);
         if (!row && !repeated)
             row = without_lights(self, words, how, pairs);
         if (!row && !repeated)
@@ -430,7 +498,7 @@ static void *THISCALL find64(void *self, uint32_t lo, uint32_t hi) {
                 }
             log_line(text.c_str());
         }
-        hit = answers.insert_or_assign(std::make_pair(lo, hi), Answer{row, words[0], formatCount.load()}).first;
+        hit = answers.insert_or_assign(std::make_pair(lo, hi), Answer{row, words[0], formatCount.load(), row && less}).first;
     } else if (!hit->second.row) {
         auto w = waiting.find({lo, hi});
         if (w != waiting.end() && hits.size() >= w->second.second + 16) {

@@ -31,6 +31,8 @@ def stocking_file(rel: str) -> bool:
 def files():
     for path in [dist / 'RE6.Wardrobe.asi', dist / 'RE6.Wardrobe.ini', *sorted((dist / 'Wardrobe').rglob('*'))]:
         rel = path.relative_to(dist).as_posix()
+        if rel.startswith('Wardrobe/_skins/') and path.suffix != '.skin':
+            continue  # the outfits' stocking maps, released with them
         if path.is_file() and '.DS_Store' not in rel:
             yield rel, path
     for name in DOCS:

@@ -2,13 +2,16 @@
 //   outfit_host <DX9 folder> <receiver archive> <donor archive> <cut|-|=> <out folder> [bust,waist,hips]
 // A donor given with a folder (a mod's DX9 folder/uPl05SherryEurope.arc) is read from there with its hands and texture
 // sets, falling back to the game's (an outfit from a costume mod, as outfit.cpp).
+// A man's clothes are made on Jake's body: give them as his archive.
 // composes the receiver's body archive (and its texture sets) with the donor's body, as the ASI does; the archives
 // keep their names in <out folder>. The body is fitted to the wearer (NOFIT=1: not), her skin's tone on it, and her own
-// chest with SKINS=<folder of .skin files>. tools/re6_outfit_swap.py builds the same archives (compare them unpacked).
+// chest with SKINS=<folder of .skin files>; NOSETS=1: the texture sets are not written. tools/re6_outfit_swap.py builds the same archives (compare them unpacked).
 #include <cstdio>
+#include <future>
 #include <memory>
 #include "../src/figure.h"
 #include "../src/fit.h"
+#include "../src/parts.h"
 
 static bool slurp(const std::string &path, std::vector<uint8_t> &out) {
     FILE *f = fopen(path.c_str(), "rb");
@@ -96,6 +99,10 @@ int main(int argc, char **argv) {
                 handPairs.emplace_back(recvName.substr(0, 5) + side + recvName.substr(5), pair);
             }
     }
+    const ArchiveName wearer = parse_archive(recvName);
+    for (const std::string &name : src.hands.empty() ? std::vector<std::string>() : borrowed_hand_sets(wearer.character, wearer.costume))
+        if (int t = load("uPlTex" + name.substr(6)); t >= 0)
+            src.receiverSets.emplace_back("uPlTex" + name.substr(6), t);
     for (auto &t : tables)
         src.tables.push_back(t.get());
     outfit::Unpack unpack = [&](int source, size_t index, std::vector<uint8_t> &out) {
@@ -103,6 +110,9 @@ int main(int argc, char **argv) {
         return zlib_inflate(files[(size_t)source].data() + e.offset, e.packed, e.size, out);
     };
     src.fromMod = getenv("MOD"); // the donor is a costume mod of another character's (outfit.cpp compose_cached)
+    std::vector<uint8_t> info; // the mod's own word on the wearer's hair (mods.cpp)
+    if (!donorDir.empty() && slurp(donorDir + "modinfo.ini", info))
+        src.tuckHair = lower(modinfo_value(std::string(info.begin(), info.end()), "tuckhair")) == "yes";
     outfit::Plan plan;
     std::string why;
     const int to = atoi(recvName.substr(3, 2).c_str()), from = getenv("NOFIT") || argv[4][0] == '=' ? to : fit::made_on(atoi(donorArg.substr(3, 2).c_str()), donorArg.find("AdaA.") == std::string::npos);
@@ -135,7 +145,7 @@ int main(int argc, char **argv) {
             return fprintf(stderr, "figure: %s\n", why.c_str()), 1;
         int tucked = 0;
         if (!outfit::plan_tuck_head(plan, src, unpack, recvName.substr(0, 5) + "Head" + recvName.substr(5), why, &tucked,
-                                    src.acHead >= 0 ? acName : "", argv[4][0] == '-' ? -1 : atof(argv[4])))
+                                    src.acHead >= 0 ? acName : "", argv[4][0] == '-' ? -1 : atof(argv[4]), true, fit::neck_of(from, to)))
             return fprintf(stderr, "head: %s\n", why.c_str()), 1;
         printf("head: %d vertices tucked\n", tucked);
         std::string headName = recvName.substr(0, 5) + "Head" + recvName.substr(5);
@@ -160,18 +170,21 @@ int main(int argc, char **argv) {
         printf("%s: %zu entries\n", name.c_str(), entries.size());
         return okay;
     };
+    std::vector<outfit::Plan> hands(handPairs.size()); // before `written`, which waits for its threads as it goes: they read these
+    std::vector<std::future<bool>> written;            // side by side: each archive reads what is loaded and writes its own file
+    auto start = [&](const std::string &name, std::vector<outfit::PlanEntry> &entries) { written.push_back(std::async(std::launch::async, [&, name] { return write(name, entries); })); };
     for (auto &archive : plan)
-        if (!write(archive.first.empty() ? recvName : archive.first, archive.second))
-            return 1;
-    for (auto &h : handPairs) {
-        if (!getenv("ALIAS") || argv[4][0] == '=')
-            break;
+        if (!(getenv("NOSETS") && archive.first.compare(0, 6, "uPlTex") == 0))
+            start(archive.first.empty() ? recvName : archive.first, archive.second);
+    for (size_t i = 0; i < handPairs.size() && getenv("ALIAS") && argv[4][0] != '='; i++) {
+        auto &h = handPairs[i];
         h.second.tables = src.tables;
-        outfit::Plan hand;
-        if (!outfit::plan_swap(h.second, unpack, hand, why) || !outfit::plan_alias_textures(hand, h.second, unpack, getenv("ALIAS"), {}, why))
+        if (!outfit::plan_swap(h.second, unpack, hands[i], why) || !outfit::plan_alias_textures(hands[i], h.second, unpack, getenv("ALIAS"), {}, why))
             return fprintf(stderr, "%s: %s\n", h.first.c_str(), why.c_str()), 1;
-        if (!write(h.first, hand[""]))
-            return 1;
+        start(h.first, hands[i][""]);
     }
-    return 0;
+    bool okay = true;
+    for (auto &w : written)
+        okay = w.get() && okay;
+    return okay ? 0 : 1;
 }

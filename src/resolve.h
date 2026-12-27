@@ -11,12 +11,12 @@
 #include <vector>
 
 // Without Core the mod stays off; another group turns only its own feature off.
-enum class Group : uint8_t { Core, Textures, Models, Vertices, ShaderRows, NullGuard, Figures, Viewer, Reload, Count };
+enum class Group : uint8_t { Core, Textures, Models, Vertices, ShaderRows, NullGuard, Figures, Viewer, Reload, Chains, Count };
 struct Addresses {
     uint32_t stageCostumes, preloadClass, createPlayer, loadResource, modelFlags, costumeVariant, setMaterial, release, gameInfo, mode, resourceManager,
         playerManager, renderer, textureObjectVtable, indexObjectVtable, keyHash, findShader, find64, bind, state, next, vertexBind, vertexNext,
         size7, size3, sizeNext, figureTable, letObjectsGo, loader, releaseGroup, notices, figureLeft, switchFigure, loadFigure, switchCall, loadCall, requestArchive, forgetResource;
-    uint32_t modelDti, materialDti, textureDti, modelVtable, textureVtable;
+    uint32_t modelDti, materialDti, textureDti, chainDti, chainCollisionDti, modelVtable, textureVtable;
     uint32_t timestamp;
     std::string missing[(int)Group::Count]; // what was not found, by group (empty: the feature is on)
     bool ok(Group g) const { return missing[(int)g].empty(); }
@@ -188,7 +188,10 @@ inline Addresses resolve_game(const uint8_t *image, uint32_t base) {
     const struct {
         const char *name;
         uint32_t Addresses::*dti, Addresses::*vtable;
-    } classes[] = {{"rModel", &Addresses::modelDti, &Addresses::modelVtable}, {"rMaterial", &Addresses::materialDti, nullptr}, {"rTexture", &Addresses::textureDti, &Addresses::textureVtable}};
+        Group group;
+    } classes[] = {{"rModel", &Addresses::modelDti, &Addresses::modelVtable, Group::Core}, {"rMaterial", &Addresses::materialDti, nullptr, Group::Core},
+                   {"rTexture", &Addresses::textureDti, &Addresses::textureVtable, Group::Core},
+                   {"rCnsTinyChain", &Addresses::chainDti, nullptr, Group::Chains}, {"rChainCol", &Addresses::chainCollisionDti, nullptr, Group::Chains}};
     for (const auto &c : classes) {
         uint32_t dti = 0, getter = 0, vtable = 0;
         unsigned dtis = 0, vtables = 0;
@@ -205,7 +208,7 @@ inline Addresses resolve_game(const uint8_t *image, uint32_t base) {
             if (u32(image + dataAt + i) == getter)
                 vtable = base + dataAt + i - 0x10, vtables++;
         if (dtis != 1)
-            lost(Group::Core, c.name);
+            lost(c.group, c.name);
         else
             a.*c.dti = dti;
         if (c.vtable && vtables != 1)

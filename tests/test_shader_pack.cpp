@@ -25,5 +25,17 @@ int main() {
     // a missing game file does not count as the original
     assert(stages_without_full_shaders(none, [](const char *) -> long long { return -1; }).empty());
     assert(kStagePackageCount == 102);
+    // the thin stages: their names are packages', and the game's own two files are joined as shipped only
+    for (const char *name : kThinStages) {
+        std::string file = name;
+        file[0] = 's';
+        const char *stage = thin_stage(file, originals);
+        assert(stage && !strcmp(stage, name));
+        assert(!thin_stage(file, [&](const char *n) { return !strcmp(n, kDonorStage) ? 6000000 : originals(n); }));
+        assert(!thin_stage(file, [&](const char *n) { return !strcmp(n, name) ? 6000000 : originals(n); }));
+        assert(!thin_stage(file, [](const char *) -> long long { return -1; }));
+    }
+    for (const char *file : {"s0101.arc", "s0006.arc", "s040.arc", "s0400.arc2", "xs0400.arc", ""})
+        assert(!thin_stage(file, originals));
     puts("test_shader_pack: ok");
 }

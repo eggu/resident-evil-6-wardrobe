@@ -51,11 +51,14 @@ static const OutfitPair kOutfitPairs[] = {
     // 2026-12-19: the full re6_swap_check.py --host run with the see-through check
     {1, 0x00, 5, 0x02, -1.0f}, {1, 0x00, 6, 0x00, -1.0f}, {1, 0x00, 6, 0x02, -1.0f}, {1, 0x01, 5, 0x02, -1.0f}, {1, 0x01, 6, 0x00, -1.0f},
 };
-// Female costumes a pair may use (tests/test_outfit.cpp checks the table). Excluded: EX3 (Omake02: mesh kind 0xffff, format
+// Costumes a pair or a mod's Wears= may use (tests/test_outfit.cpp checks the table). Excluded: EX3 (Omake02: mesh kind 0xffff, format
 // 0xd877801b), Helena Debola (her body holds a monster's head), Ada B (no clothes materials, no chain file).
 inline bool outfit_candidate(int character, uint8_t costume) {
     switch (character) {
+    case 0: case 2: // the men, in mods that name them: the costumes the game loads cloth chains for
     case 1: return costume == 0x00 || costume == 0x01 || costume == 0x10 || costume == 0x11;
+    case 3: return costume == 0x00 || costume == 0x01;
+    case 4: return costume == 0x00 || costume == 0x02 || costume == 0x03 || costume == 0x10 || costume == 0x11;
     case 5: return costume <= 0x03 || costume == 0x10 || costume == 0x11;
     case 6: return costume == 0x00 || costume == 0x02 || costume == 0x10 || costume == 0x11;
     default: return false;
@@ -66,6 +69,18 @@ inline const OutfitPair *outfit_pair(int character, uint8_t costume, int donorCh
         if (p.character == character && p.costume == costume && p.donorCharacter == donorCharacter && p.donorCostume == donorCostume)
             return &p;
     return nullptr;
+}
+// Whether a costume may wear another one of the same character: any of them, checked or not (the user's choice: Helena's
+// Usa/Asia and Extra 1/2 show a gap at the neck in each other's clothes). The agent has no head archive to compose with.
+inline bool outfit_own(int character, uint8_t costume, int donorCharacter, uint8_t donorCostume) {
+    return character == donorCharacter && character != 7 && costume != donorCostume && find_costume(character, costume) && find_costume(character, donorCostume);
+}
+// Whether any costume of the character passes: her costumes share their presets, so what one wears the others may too.
+template <typename Fits> inline bool outfit_any_costume(int character, Fits fits) {
+    for (int i = 0; character >= 0 && character < kCharacters && i < kCharacterInfo[character].costumeCount; i++)
+        if (fits(kCharacterInfo[character].costumes[i].id))
+            return true;
+    return false;
 }
 // Whether the receiver's head is tucked under the donor's skin (a pair not in the table, a mod's body: yes).
 inline bool outfit_tuck(int character, uint8_t costume, int donorCharacter, uint8_t donorCostume) {
@@ -215,6 +230,7 @@ struct Sources {
     bool fromMod = false;      // the donor's body is a costume mod made for another character (plan_graft)
     int donorHead = -1;        // the donor's head archive and its sets, for a pair with a chest height (plan_graft)
     std::vector<int> donorHeadSets;
+    bool tuckHair = false;     // the outfit's collar or scarf takes the wearer's hair in (modinfo.ini Tuckhair=yes)
     int acHead = -1;           // the receiver's accessory head archive (Helena Usa/Asia: the cutscene face), if any
     // the receiver's hand models (plNNN1/2) -> the donor hand's MRL (table, entry): the hands' states in the
     // receiver's sets (pl0101_0) become it, as the hand archive's own model is the donor's
@@ -443,7 +459,8 @@ inline bool plan_swap(const Sources &src, const Unpack &unpack, Plan &out, std::
     return true;
 }
 
-// The plan's body model with the breast bones where the receiver's body has them (outfit_model.h align_bones).
+// The plan's body model with the breast bones where the receiver's body has them (outfit_model.h align_bones), and the
+// donor's chain fitted to them (fit_chains).
 static const std::set<uint8_t> kAlignedBones = {120, 121, 122, 123};
 inline bool plan_align_bones(Plan &plan, const Sources &src, const Unpack &unpack, std::string &why) {
     std::string body = body_path(src[src.receiver]);
@@ -456,9 +473,20 @@ inline bool plan_align_bones(Plan &plan, const Sources &src, const Unpack &unpac
             std::vector<uint8_t> data = p.data;
             if (p.source >= 0 && !unpack(p.source, p.index, data))
                 return why = "the body model cannot be read", false;
-            if (recv.empty() || !align_bones(data, recv, kAlignedBones))
+            Bones was, now;
+            if (recv.empty() || !read_bones(data, was) || !align_bones(data, recv, kAlignedBones) || !read_bones(data, now))
                 return why = "the bones cannot be aligned", false;
             p = PlanEntry{-1, 0, p.entry, data};
+            const std::map<uint32_t, std::string> chains = chain_paths(src[src.receiver]);
+            const auto own = chains.find(kChainType);
+            for (PlanEntry &c : plan[""])
+                if (c.entry.type == kChainType && (c.entry.path == body || (own != chains.end() && c.entry.path == own->second))) {
+                    std::vector<uint8_t> chain = c.data;
+                    if (c.source >= 0 && !unpack(c.source, c.index, chain))
+                        return why = "the chain file cannot be read", false;
+                    fit_chains(chain, was, now, kAlignedBones);
+                    c = PlanEntry{-1, 0, c.entry, chain};
+                }
             return true;
         }
     return why = "no body model", false;
@@ -521,7 +549,10 @@ static const double kNoGraft = 1e9;
 // A head's (or an event face's) skin fitted to the body it is worn on, below the height `below` (a graft's cut). Without
 // a graft a head that ends at the neck goes over the body's neck opening, only its hem under the skin: pulled in under
 // the skin it left the opening gaping round it (Ada on Sherry's body). Returns the vertices moved, -1 as tuck_under.
-inline int seat_head(std::vector<uint8_t> &model, const std::set<uint32_t> &mats, const Model &body, const Mrl *mrl, double below) {
+// A man's (`neck`): his bare chest and the necklace on it go wholly under the clothes.
+inline int seat_head(std::vector<uint8_t> &model, const std::set<uint32_t> &mats, const Model &body, const Mrl *mrl, double below, const Neck &neck = {}) {
+    if (neck.jaw != kJawY)
+        return tuck_under(model, mats, tuck_cover(body, mrl, true), 1.0, below, neck);
     Model m;
     if (!m.parse(model))
         return -1;
@@ -531,7 +562,7 @@ inline int seat_head(std::vector<uint8_t> &model, const std::set<uint32_t> &mats
     const std::vector<Vec3> skin = mrl && below >= kNoGraft && low >= kHemY ? tuck_cover(body, mrl, false) : std::vector<Vec3>();
     if (skin.empty())
         return tuck_under(model, mats, tuck_cover(body, mrl, below >= kNoGraft), 1.0, below);
-    const int n = tuck_under(model, mats, tuck_cover(body, mrl, true, true), kUnderNeck), hem = n < 0 ? -1 : close_hem(model, mats, skin);
+    const int n = tuck_under(model, mats, tuck_cover(body, mrl, true, true), kUnderNeck, 1e9, {}, kTuckFade), hem = n < 0 ? -1 : close_hem(model, mats, skin);
     return hem < 0 ? -1 : n + hem;
 }
 // A head's skin by main color map: hair materials name the face map too. earLight: the face's rim light copy.
@@ -545,8 +576,18 @@ inline std::set<uint32_t> head_skin(const Model &head, const Mrl &headMrl) {
     }
     return face;
 }
+// A head's hair by main color map, for tuck_hair.
+inline std::set<uint32_t> head_hair(const Model &head, const Mrl &headMrl) {
+    std::set<uint32_t> hair;
+    for (uint32_t i = 0; i < head.materials; i++) {
+        const int m = headMrl.find(head.material_hash(i));
+        if (m >= 0 && headMrl.main_map((uint32_t)m).find("hair") != std::string::npos)
+            hair.insert(i);
+    }
+    return hair;
+}
 inline bool plan_tuck_head(Plan &plan, const Sources &src, const Unpack &unpack, const std::string &name, std::string &why, int *moved = nullptr,
-                           const std::string &acName = "", double cut = -1, bool tuck = true) {
+                           const std::string &acName = "", double cut = -1, bool tuck = true, const Neck &neck = {}) {
     Model head, body;
     Mrl headMrl;
     long mod = head_model(src, unpack, head, headMrl);
@@ -573,9 +614,19 @@ inline bool plan_tuck_head(Plan &plan, const Sources &src, const Unpack &unpack,
     // with the donor's neck base (a chest height) the head stays as it is: the base goes under it (plan_graft)
     const double below = src.donorHead >= 0 ? 0 : cut >= 0 ? cut : kNoGraft; // the receiver's own neck is above a graft's cut: the head fits it
     std::vector<uint8_t> model = head.d;
-    int n = tuck ? seat_head(model, head_skin(head, headMrl), body, &skinMrl, below) : 0;
+    std::set<uint32_t> mats = head_skin(head, headMrl);
+    for (uint32_t i = 0; neck.jaw != kJawY && i < head.materials; i++)
+        mats.insert(i);
+    int n = tuck ? seat_head(model, mats, body, &skinMrl, below, neck) : 0;
     if (n < 0)
         return why = "the head left its model box", false;
+    const std::vector<Vec3> collar = src.tuckHair ? tuck_cover(body, &skinMrl, true, true) : std::vector<Vec3>();
+    if (src.tuckHair) {
+        const int h = tuck_hair(model, head_hair(head, headMrl), collar);
+        if (h < 0)
+            return why = "the hair left its model box", false;
+        n += h;
+    }
     std::vector<PlanEntry> &out = plan[name];
     out.clear();
     for (size_t i = 0; i < src[src.head].size(); i++)
@@ -587,15 +638,17 @@ inline bool plan_tuck_head(Plan &plan, const Sources &src, const Unpack &unpack,
             const ArcEntry &e = src[src.acHead][i];
             std::string low = lower(e.path), file = low.substr(low.find_last_of('\\') + 1);
             Model cs;
-            if (e.type != kModelType || low.find("\\event\\face\\") == std::string::npos || file.size() != 9 || file.compare(7, 2, "00") ||
-                !unpack(src.acHead, i, buf) || !cs.parse(buf)) { // cs_plCC00, not its eyes or hair
+            const bool face = low.find("\\event\\face\\") != std::string::npos && file.size() == 9 && !file.compare(7, 2, "00"); // cs_plCC00, not its eyes or hair
+            const bool other = neck.jaw != kJawY && low.find("\\model\\pl") != std::string::npos; // a man's in an extra costume: a second whole head, chest and all
+            const bool hair = src.tuckHair && low.find("\\event\\face\\") != std::string::npos && file.size() == 9 && !file.compare(7, 2, "02"); // cs_plCC02
+            if (e.type != kModelType || !(face || other || hair) || !unpack(src.acHead, i, buf) || !cs.parse(buf)) {
                 ac.push_back(PlanEntry{src.acHead, i, e, {}});
                 continue;
             }
             std::set<uint32_t> all;
             for (uint32_t k = 0; k < cs.materials; k++)
                 all.insert(k);
-            int f = seat_head(buf, all, body, &skinMrl, below);
+            int f = hair ? tuck_hair(buf, all, collar) : seat_head(buf, all, body, &skinMrl, below, neck);
             if (f < 0)
                 return why = "the cutscene face left its model box", false;
             n += f;

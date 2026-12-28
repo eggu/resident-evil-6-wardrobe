@@ -36,6 +36,7 @@ static int wrong_106(const Addresses &a) {
         X(switchCall, 0x9fbb63), X(switchFigure, 0x9f6f50), X(letObjectsGo, 0x9f3de0), X(releaseGroup, 0x588280), X(loader, 0x17c6218),
         X(notices, 0x186465c), X(figureLeft, 0x537ba0), X(loadCall, 0x9fb9ce), X(loadFigure, 0x58ce30), X(requestArchive, 0x589380),
         X(forgetResource, 0xf25e60), X(chainDti, 0x1867ccc), X(chainCollisionDti, 0x186796c),
+        X(attachChain, 0x5e0910), X(bodyPose, 0x5c0af0), X(placeJoints, 0xfdcb80), X(bodySetModel, 0x5c0990), X(bodyKill, 0x5c0960),
 #undef X
     };
     int wrong = 0;

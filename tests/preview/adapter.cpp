@@ -269,6 +269,9 @@ int figure_open() { return 1; }
 static bool autoRotate = true;
 bool figure_auto_rotate() { return autoRotate; }
 void set_figure_auto_rotate(bool on) { autoRotate = on; }
+static bool cloth = true;
+bool figure_cloth() { return cloth; }
+void set_figure_cloth(bool on) { cloth = on; }
 static float rotateSpeed = 1, rotateDelay = 10;
 float figure_rotate_speed() { return rotateSpeed; }
 float figure_rotate_delay() { return rotateDelay; }

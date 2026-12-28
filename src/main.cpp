@@ -2,6 +2,7 @@
 // settings, input capture while the panel is open and the D3D9 Present/Reset chain (same structure as the other RE6 mods).
 #include "wardrobe.h"
 #include "resolve.h"
+#include "scene_cloth.h"
 #include <d3d9.h>
 #include <dinput.h>
 #include <algorithm>
@@ -15,7 +16,7 @@
 #include "imgui_impl_win32.h"
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
-const char *const kVersion = "RE6 Wardrobe 1.1.0";
+const char *const kVersion = "RE6 Wardrobe 1.1.1";
 static const unsigned kRendererDevice = 0x100;
 
 static CRITICAL_SECTION settingsLock, guiLock;
@@ -571,6 +572,7 @@ static DWORD WINAPI install(void *) {
     parts_start();
     install_game_hooks();
     install_figure_viewer_hooks();
+    install_scene_cloth();
     // Rows made from other materials may sample a texture this one lacks: the binding skips it instead of crashing.
     if (install_shader_rows())
         log_line(install_null_texture_guard() ? "Null texture guard on" : "Null texture guard: code differs; off");

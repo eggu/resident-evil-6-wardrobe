@@ -191,6 +191,8 @@ void set_figure_auto_rotate(bool on);
 float figure_rotate_speed(); // times the game's own ([Panel] FigureRotateSpeed)
 float figure_rotate_delay(); // seconds after the player turned it ([Panel] FigureRotateDelay)
 void set_figure_rotate(float speed, float delay);
+bool figure_cloth(); // whether an outfit's cloth sways as a figure turns ([Panel] FigureCloth, on unless 0)
+void set_figure_cloth(bool on);
 bool figure_reloaded(); // the figure shown was last loaded by figure_viewer_reload, not opened by the player
 bool figure_viewer_active(); // the viewer loads or shows a figure now (not the campaign)
 void wear_pass(std::set<std::wstring> &inUse);                        // parts worker: compose and publish the choices

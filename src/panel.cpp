@@ -63,6 +63,12 @@ static void rotate_controls(const char *label) {
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("%s", T("Off: a figure stays as you turned it in the viewer.", "끄면 뷰어에서 피규어가 돌려 둔 방향 그대로 있습니다."));
+    ImGui::SameLine();
+    bool cloth = figure_cloth();
+    if (ImGui::Checkbox(T("Cloth sways###cloth", "천 흔들림###cloth"), &cloth))
+        set_figure_cloth(cloth), save_settings();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", T("Off: an outfit's cloth hangs still as the figure turns.", "끄면 피규어를 돌려도 의상의 천이 늘어진 채 가만히 있습니다."));
     if (!spin)
         return;
     float speed = figure_rotate_speed(), delay = figure_rotate_delay();
@@ -721,7 +727,6 @@ static bool figure_bar() {
                     ImGui::SetTooltip("%s", T("Opens this costume in the Wardrobe tab.", "이 의상을 옷장 탭에서 엽니다."));
             }
     }
-    ImGui::SameLine();
     rotate_controls(T("Auto-rotate###figspin", "자동 회전###figspin"));
     ImGui::Separator();
     return edit;

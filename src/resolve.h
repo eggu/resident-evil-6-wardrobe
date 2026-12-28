@@ -11,11 +11,12 @@
 #include <vector>
 
 // Without Core the mod stays off; another group turns only its own feature off.
-enum class Group : uint8_t { Core, Textures, Models, Vertices, ShaderRows, NullGuard, Figures, Viewer, Reload, Chains, Count };
+enum class Group : uint8_t { Core, Textures, Models, Vertices, ShaderRows, NullGuard, Figures, Viewer, Reload, Chains, SceneCloth, Count };
 struct Addresses {
     uint32_t stageCostumes, preloadClass, createPlayer, loadResource, modelFlags, costumeVariant, setMaterial, release, gameInfo, mode, resourceManager,
         playerManager, renderer, textureObjectVtable, indexObjectVtable, keyHash, findShader, find64, bind, state, next, vertexBind, vertexNext,
-        size7, size3, sizeNext, figureTable, letObjectsGo, loader, releaseGroup, notices, figureLeft, switchFigure, loadFigure, switchCall, loadCall, requestArchive, forgetResource;
+        size7, size3, sizeNext, figureTable, letObjectsGo, loader, releaseGroup, notices, figureLeft, switchFigure, loadFigure, switchCall, loadCall, requestArchive, forgetResource,
+        attachChain, bodyPose, placeJoints, bodySetModel, bodyKill;
     uint32_t modelDti, materialDti, textureDti, chainDti, chainCollisionDti, modelVtable, textureVtable;
     uint32_t timestamp;
     std::string missing[(int)Group::Count]; // what was not found, by group (empty: the feature is on)
@@ -105,6 +106,20 @@ static const Signature kSignatures[] = {
     {Group::Reload, "archive entry kept", "83 7e 0c 00 75 07 c7 46 0c 03 00 00 00", Kind::Field, 0, nullptr},
     {Group::Reload, "archive entry loaded", "8b 4e 08 85 c9 74 ?? 8b 41 50 c1 e8 04 a8 01 74", Kind::Field, 0, nullptr},
     {Group::Reload, "archive entry to load", "c7 47 08 00 00 00 00 89 4f 0c 89 57 10", Kind::Field, 0, nullptr},
+    {Group::SceneCloth, "attachChain", "56 57 8b f9 8b 07 8b 50 48 ff d2 8b 07 8b 50 4c 8b cf ff d2 6a 00 b9 ?? ?? ?? ?? e8 ?? ?? ?? ?? 8b f0 85 f6 75 05 5f 5e c2 04 00", Kind::Function, 0, &Addresses::attachChain},
+    {Group::SceneCloth, "bodyPose", "56 8b f1 8b 8e 28 3c 00 00 85 c9 74 14 e8 ?? ?? ?? ?? 84 c0 74 0b 8b 8e 28 3c 00 00 e8 ?? ?? ?? ?? 8b ce 5e e9", Kind::Function, 0, &Addresses::bodyPose},
+    {Group::SceneCloth, "placeJoints", "85 c9 74 14 e8 ?? ?? ?? ?? 84 c0 74 0b 8b 8e 28 3c 00 00 e8 ?? ?? ?? ?? 8b ce 5e e9 ?? ?? ?? ??", Kind::Call, 28, &Addresses::placeJoints},
+    {Group::SceneCloth, "bodySetModel", "8b 44 24 04 56 50 8b f1 e8 ?? ?? ?? ?? c6 86 d4 3b 00 00 00 5e c2 04 00", Kind::Function, 0, &Addresses::bodySetModel},
+    {Group::SceneCloth, "bodyKill", "56 8b f1 e8 ?? ?? ?? ?? 8b 8e 28 3c 00 00 85 c9 74 12 8b 01 8b 10 6a 01 ff d2 c7 86 28 3c 00 00 00 00 00 00 5e c3", Kind::Function, 0, &Addresses::bodyKill},
+    {Group::SceneCloth, "chain: steps to make up", "8b 86 b8 00 00 00 d9 86 34 02 00 00", Kind::Field, 0, nullptr},
+    {Group::SceneCloth, "chain: solved", "c6 86 85 00 00 00 00 85 c0 74 ?? 8b 16 50 8b 42 64", Kind::Field, 0, nullptr},
+    {Group::SceneCloth, "chain: restart, switch", "8a 86 30 03 00 00 3c 01 75 14 8b 06 8b 50 48 6a 00 8b ce ff d2 c6 86 30 03 00 00 02", Kind::Field, 0, nullptr},
+    {Group::SceneCloth, "chain: let go", "81 60 10 ff df ff ff 8b 8e a4 31 00 00 8b 01 8b 50 3c ff d2", Kind::Field, 0, nullptr},
+    {Group::SceneCloth, "chain: parent", "8b 4c 24 08 89 4e 64 5e c2 04 00", Kind::Field, 0, nullptr},
+    {Group::SceneCloth, "chain: steps of any length", "a8 10 74 05 0f 28 c1 eb 08 f3 0f 10 86 8c 00 00 00 83 be b8 00 00 00 00", Kind::Field, 0, nullptr},
+    {Group::SceneCloth, "chain: carried along", "80 be 35 03 00 00 00 74 ?? 8b 4c 24 3c 81 c1 c0 00 00 00 51 8d 86 f0 02 00 00 50 8b ce e8", Kind::Field, 0, nullptr},
+    {Group::SceneCloth, "chain: a group's gravity", "f3 0f 59 57 30 f3 0f 11 94 24 ?? ?? 00 00 f3 0f 10 57 34 f3 0f 59 d0 f3 0f 11 94 24 ?? ?? 00 00 f3 0f 10 57 38 f3 0f 59 d0", Kind::Field, 0, nullptr},
+    {Group::SceneCloth, "joint of an id", "8b 91 98 03 00 00 25 ff 00 00 00 0f b6 04 02 3b 81 90 03 00 00 73 ?? 8d 04 80 c1 e0 05 03 81 94 03 00 00", Kind::Field, 0, nullptr},
 };
 static const size_t kHookBytes = 5;
 

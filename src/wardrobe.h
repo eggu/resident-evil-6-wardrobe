@@ -1,6 +1,6 @@
 // Shared declarations of RE6 Wardrobe. main.cpp: settings, input and the D3D9 overlay; game.cpp: the costume hooks;
-// mods.cpp: the mod folder and the archive redirect; outfit.cpp: other costumes' bodies; parts.cpp, cache.cpp: recolored archives; panel.cpp and
-// parts_panel.cpp, presets_panel.cpp: the ImGui panel.
+// mods.cpp: the mod folder and the archive redirect; outfit.cpp: other costumes' bodies; parts.cpp, cache.cpp: recolored archives; panel.cpp,
+// wardrobe_tab.cpp and *_panel.cpp: the ImGui panel.
 #pragma once
 #include <windows.h>
 #include <cstdint>
@@ -22,6 +22,12 @@ void log_line(const char *line);
 bool readable(const void *p, size_t n);
 const char *panel_key_name();
 const char *figure_key_name(int step); // [Keys] PreviousModKey (-1), NextModKey (1), or "off"
+// The shortcuts changed in the Settings tab: the next key pressed becomes that one's.
+enum { kKeyPanel, kKeyPrevious, kKeyNext, kKeyCount, kKeyNone = -1 };
+void start_binding(int shortcut); // kKeyNone: waits no more
+int binding_key();                // the one waiting
+bool binding_key_taken();         // the key pressed is another one's
+void turn_off_key(int shortcut);  // the previous or the next mod's
 void step_figure_mod(int step);        // panel.cpp: the open figure's costume takes the mod before (-1) or after (1)
 bool note_showing();                   // its name, on screen for a moment with the panel closed too
 void draw_note();
@@ -30,13 +36,15 @@ bool tone_enabled();               // [Cutscene] ToneFallback, Settings tab
 void set_tone_enabled(bool on);
 int tone_brightness();             // [Cutscene] Brightness, percent
 void set_tone_brightness(int percent);
+int cloth_at_cuts();               // [Cutscene] ClothAtCuts, in the INI only: which of scene_cloth::kSettlings
 #ifdef WARDROBE_DEV // build.py --dev, never in a release: the Developer tab and a detailed log
 constexpr bool developer_mode() { return true; }
 #else
 constexpr bool developer_mode() { return false; }
 #endif
 std::wstring game_folder();                 // folder of BH6.exe and the ASI, with a trailing backslash
-uint8_t story_choice(int character);        // what the game uses: kGameDefault while the shader packages are missing
+uint8_t story_choice(int character);        // what the game uses: kGameDefault while the shader packages are missing or Helena carries Deborah
+uint8_t chosen_costume(int character);      // the same whatever the stage: for files made ahead (parts worker)
 uint8_t saved_story_choice(int character);  // what the user picked (panel, INI)
 bool story_shaders_ready();                 // mods.cpp: every stage has a full shader package, or shaders_approx()
 bool shaders_approx();                      // [Shaders] Approximate: story costumes without the pack, made rows only
@@ -59,6 +67,7 @@ GameView game_view();
 void keep_costume_models(); // render thread, once per frame: chosen costumes keep the main draw path
 void *loaded_resource(uintptr_t dti, const char *path); // loaded only, counted: release_resource (live.cpp)
 std::vector<std::pair<int, uint8_t>> shown_costumes(); // what the players wear now
+bool players_in_play();                                // false: the menus, the figure viewer, a load
 
 // ---- shader_synth.cpp: a cutscene permutation the packages lack, made from loaded rows ----
 bool install_shader_rows();
@@ -73,8 +82,14 @@ std::string fallback_tone_status();
 
 // ---- mods.cpp ----
 void scan_mods();                 // reads Wardrobe\_mods again and rebuilds the redirects
+Variant mod_variant(const std::string &name); // one of them, without a name when there is none
 std::vector<Variant> mod_variants();
 uint8_t worn_in_campaign(int character); // game.cpp: the choice, else the stage's costume; kGameDefault: not in a campaign, or not known yet
+bool carrying_deborah(int character); // game.cpp: the stage has Helena carry Deborah, whom only its own costume has
+bool deborah_outfit();                 // main.cpp: [Story] DeborahOutfit: Helena keeps her chosen outfit there, with Deborah on her back
+void set_deborah_outfit(bool on);
+bool deborah_near();                   // mods.cpp: in the chapter that has her: Helena's chosen outfit is made with her on the back
+void deborah_left();                   // something was chosen: no longer, when nobody is in play
 bool unworn_in_campaign(int character, int costume); // game.cpp: the stage's costume, loaded for cutscene faces only
 void rebuild_redirects();         // after the selection changed
 bool install_file_hooks();
@@ -82,7 +97,9 @@ std::vector<std::string> recent_loads(); // last costume archives the game opene
 std::map<std::string, std::wstring> mod_redirects(); // lower-case archive name -> selected variant's file
 void archive_opening(const std::string &file, const std::wstring &from); // game.cpp: the game is about to read it from there
 bool archive_changed(const std::string &file);       // read from another file than the one it would be served from now
-unsigned archive_opens(const std::string &file);     // how often the game opened a costume archive (lower case)
+unsigned costume_loads(int character, uint8_t costume); // mods.cpp: how often it came on (CostumeLoads), for the shuffles
+void costume_made(int character, uint8_t costume);      // game.cpp: a player was made in it
+bool archives_quiet(unsigned ms);                       // no costume archive was opened for so long
 bool archive_loaded_from(const std::string &file, std::wstring &variant); // the mod/outfit file the game last read it from (empty: the game's); false: not opened yet
 HANDLE open_unhooked(const std::wstring &path, bool write, bool existing = false);
 
@@ -98,6 +115,8 @@ void keep_legacy_parts(const IniRows &rows); // put back the ones not moved
 // ---- parts.cpp ----
 void parts_start();   // reads the part data, then the compose worker composes for the saved states
 void parts_changed(); // a part, tint or mod selection changed: compose again
+void parts_ask();     // the same, for a load
+bool parts_wait(DWORD ms); // until what was asked by now is made; false: not in time
 void parts_clear_cache(); // Settings tab: the next pass deletes every cache file not in use
 std::wstring parts_serve(const std::string &file, const std::wstring &variant); // composed copy to serve, or empty
 std::wstring hair_serve(const std::string &file, const std::wstring &variant);  // the same of a set nobody wears: the worn costume's hair color alone
@@ -110,7 +129,10 @@ int cache_limit_mb();
 int cache_used_mb(); // Wardrobe\_cache as the last pass left it; -1: no pass yet
 int cache_chosen_mb(); // of it, the files the choices need (every costume, worn or not): never deleted
 std::string parts_status();
-bool parts_progress(const char *&step, float &fraction); // a change being made: its step and how far (0..1)
+// What is being made: its step, how far (0..1) and for which costume (-1: every one of the character's). False while
+// files are only checked, as they all are after any change.
+bool parts_progress(const char *&step, float &fraction, int &character, int &costume);
+void parts_making(const std::string &archive); // parts worker: a file for this archive's costume is made now, not found in the cache
 
 void parts_blink(int character, uint8_t costume, const std::string &path); // a Tint list choice blinks
 const StockingData *stocking_data(int character, uint8_t costume); // the worn body's (an outfit's donor); null: none (Wardrobe\_parts)
@@ -129,6 +151,7 @@ void set_stockings_debug(bool on);
 // ---- outfit.cpp: another costume's body worn by a costume ([Outfit] rows, outfit.h) ----
 std::vector<std::pair<int, uint8_t>> outfit_donors(int character, uint8_t costume); // the character's other costumes and the checked pairs (outfit.h)
 // false: its own body; `mod`: the donor's costume mod, empty for the game's
+uint8_t shown_costume(int character, uint8_t costume); // the costume whose clothes and looks it shows: itself, but for the one with Deborah
 bool outfit_choice(int character, uint8_t costume, int &donor, uint8_t &donorCostume, std::string *mod = nullptr);
 bool outfit_from_mod(int character, uint8_t costume); // no part data fits a mod's body but its own
 std::wstring worn_mod_folder(int character, uint8_t costume); // of the worn mod's body archive; empty: no mod worn
@@ -153,6 +176,10 @@ figure::Figure figure_choice(int character, uint8_t costume); // the outfit's bu
 // set, the mod's own row for a mod that brings a shape, so other clothes on the costume keep theirs.
 figure::Figure figure_default(int character, uint8_t costume, std::string *key = nullptr);
 std::string outfit_hair(int character, uint8_t costume); // the hair color the worn mod brings, as a row of the Hair part, or empty
+IniRows outfit_parts_rows(int character, uint8_t costume); // the rows it brings for the parts and
+IniRows outfit_tint_rows(int character, uint8_t costume);  // the tints (modinfo.ini Part.<name>=, Tint.<texture>=)
+std::string seen_mod(int character, uint8_t costume);      // its name; empty: the game's clothes, a mod under another costume's too
+std::string shown_mod(int character, uint8_t costume);     // mods.cpp: of the clothes on now, where the choice is a shuffle's next
 void put_figure_choice(int character, uint8_t costume, const figure::Figure &f); // into the INI, unsaved
 void set_figure_choice(int character, uint8_t costume, const figure::Figure &f);
 briefs::Look briefs_choice(int character, uint8_t costume); // the worn mod's briefs ([Briefs], briefs.h)
@@ -200,6 +227,18 @@ std::wstring wear_serve(const std::string &file);                     // compose
 std::map<std::string, std::wstring> wear_files();                     // lower-case set archive -> composed file
 std::string wear_status();
 
+// ---- wet.cpp: clothes that get wet (wet.h) ----
+bool install_wet();
+namespace wet { enum Start : int; }
+wet::Start comes_in_wet(int character);        // game.cpp: whether the game has the character come into this stage wet, or with shining skin (wet.h)
+bool wet_ready();                             // the slider does something
+int wetness(int character, uint8_t costume, int *brought = nullptr); // [Wet], percent: how wet the character looks in it, everywhere: one value for all but the mods that bring one (`brought`, else -1)
+void set_wetness(int character, uint8_t costume, int percent);       // shows at once; save_settings keeps it
+bool wet_automatic();                         // [Wet] Automatic, on unless 0: what a costume mod wears gets wet where the game wets its own
+void set_wet_automatic(bool on);
+void wet_changed();                           // any thread: a costume, a mod or a load changed what is worn
+void wet_frame();                             // render thread, every frame
+
 // ---- live.cpp: painted textures put into the loaded ones (render thread) ----
 struct IDirect3DDevice9;
 struct LiveJob {
@@ -227,19 +266,43 @@ void parts_shape_changed(); // a body shape was set: compose it, show it (an ope
 void parts_live_wake(); // the worn costumes or a loaded texture changed: send the looks again (no compose)
 
 
-// ---- parts_panel.cpp, presets_panel.cpp: sections of the Wardrobe tab ----
-void parts_draw(int character, uint8_t costume, bool original);
-void tints_draw(int character, uint8_t costume);
+// ---- The panel: panel.cpp (the window and the other tabs), wardrobe_tab.cpp, and an editor per column of its table ----
+enum { kColumnPreset, kColumnMod, kColumnShape, kColumnParts, kColumnStockings, kColumns };
+struct CostumeLook { // what is chosen for a costume, in the table's words; plain: as the game has it
+    std::string text[kColumns];
+    bool plain[kColumns];
+};
+const CostumeLook &costume_look(int character, uint8_t costume); // good for the frame
+void costume_looks_frame();
+void wardrobe_tab();
+void open_costume(int character, uint8_t costume); // in the Wardrobe tab, which panel.cpp turns to:
+extern bool wardrobeAsked;
+bool table_cell(const char *id, const std::string &text, bool plain, bool chosen);
+std::string costume_name(int character, uint8_t costume);  // "Ada Extra 1 (Omake00)"
+std::string costume_short(int character, uint8_t costume); // "Extra 1"
+bool want_korean();
+void parts_draw(int character, uint8_t costume, bool original); // parts_panel.cpp: parts and tints
+void parts_reset(int character, uint8_t costume);               // those of the two shown
+int parts_set(int character, uint8_t costume, bool original);   // how many differ from the costume's own
+int tints_set(int character, uint8_t costume);
 void stockings_draw(int character, uint8_t costume, bool fit); // stockings_panel.cpp
+bool stockings_editable(int character, uint8_t costume); // false: stockings_draw only says why not
+void stockings_reset(int character, uint8_t costume);
+std::string stockings_shown(int character, uint8_t costume); // what is worn, empty: none
 void stockings_panel_reload(); // after a preset is applied: the panel reads the INI again
-void presets_draw(int character, uint8_t costume, bool original);
+void presets_draw(int character, uint8_t costume); // presets_panel.cpp
+void presets_watch(int character, uint8_t costume); // every frame for the costume edited: whether it still looks as its preset
+void presets_check();                               // a look or a preset changed elsewhere: every costume's mark is looked at again
+std::string preset_shown(int character, uint8_t costume); // its preset, " *" when changed since; empty: none
+bool stockings_shuffled(int character, uint8_t costume);
 std::map<int, std::string> mod_draws(); // mods.cpp: the mod drawn per shuffled costume
 // Each mod keeps its own look: " @ <mod>" after a costume's Parts/Tint section and [Preset] key while that mod is worn
 // (a shuffled costume: the mod drawn), empty for the game's own costume.
 std::string look_tag(int character, uint8_t costume);
-bool in_shuffle(int character, uint8_t costume, const std::string &name); // [Shuffle off]: false when left out
-void set_in_shuffle(int character, uint8_t costume, const std::string &name, bool on);
-std::vector<std::string> shuffle_pool(int character, uint8_t costume, const std::vector<Variant> &all); // "original" and mods drawn from
+bool preset_shuffled(int character, uint8_t costume); // presets_panel.cpp: the costume draws a preset at every load
+std::set<std::string> shuffle_left_out(int character, uint8_t costume); // [Shuffle off]: the entries it does not draw
+void set_in_shuffle(int character, uint8_t costume, const std::vector<std::string> &entries, bool on);
+void dress_legs(int character, uint8_t costume, const std::string &mod); // wardrobe_tab.cpp: that mod's own stockings on, those of the one worn off
 void mods_frame();                      // render thread, every frame: draws a shuffled costume's next mod after a load
 void presets_frame(); // render thread, every frame: "(shuffle)" draws at each load of the costume
 

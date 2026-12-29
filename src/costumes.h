@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -66,6 +67,22 @@ inline std::string costume_label(int character, uint8_t id) {
 // The costume byte the game should use: the story choice when that class exists for the character, else the game's.
 inline uint8_t resolve_costume(int character, uint8_t gameCostume, uint8_t choice) {
     return choice != kGameDefault && find_costume(character, choice) ? choice : gameCostume;
+}
+// Helena with Deborah on her back (Leon's chapter 2, stage 209 alone): Deborah is part of this costume's body model (pl0120,
+// with bones, a chain and a class of its own), so any other costume in its place leaves her out.
+inline bool carries_deborah(int character, uint8_t stage) { return character == 1 && stage == 0x02; }
+// Whether a stage's shader package ("s0209.arc") is hers or one of the two before it (1), or another stage's (0); -1: no
+// stage's. The game's stage table (0x1789858): Leon's chapter 2 is 210, 200, 201, 202, 279, 209, 203; the other 2xx are
+// his chapter 3 (204, 206, 250) and Ada's (207, 203, 272).
+inline int deborah_stage(const std::string &package) {
+    if (package.size() != 9 || package[0] != 's' || package.compare(5, 4, ".arc") || package.find_first_not_of("0123456789", 1) != 5 || !package.compare(1, 2, "00"))
+        return -1;
+    const std::string stage = package.substr(1, 4);
+    return stage == "0202" || stage == "0279" || stage == "0209";
+}
+// The costume whose clothes and looks one shows: the one with Deborah those of the story's choice, when `dressed`.
+inline uint8_t clothes_of(int character, uint8_t costume, bool dressed, uint8_t chosen) {
+    return dressed && carries_deborah(character, costume) && find_costume(character, chosen) ? chosen : costume;
 }
 // A costume loaded only because the stage names it, while the character wears another one: a cutscene takes its face.
 inline bool stage_only(int character, int costume, uint8_t stage, uint8_t choice) {
@@ -130,6 +147,13 @@ inline ArchiveName parse_archive(const std::string &fileName) {
         }
     return out;
 }
+// Whose costume an archive is, to name it: a texture set's is the one of its digit ("uPlTex0600_1.arc": Ada's 0).
+inline ArchiveName archive_owner(const std::string &fileName) {
+    ArchiveName a = parse_archive(fileName);
+    if (a.character >= 0 && a.costume < 0 && fileName.size() > 8 && find_costume(a.character, (uint8_t)(fileName[8] - '0')))
+        a.costume = fileName[8] - '0';
+    return a;
+}
 
 // Whole-body models only a cutscene has (its event archive carries them): Jake e4210, Sherry hurt in e3070 and in a shirt
 // in e3300. The chosen costume's body takes their place, as a stage costume's does. Leon's pl0003 (e4160, a head) and
@@ -139,6 +163,10 @@ struct CutsceneBody {
     int model;
 };
 static const CutsceneBody kCutsceneBodies[] = {{4, 450}, {5, 530}, {5, 550}};
+// What a mod says of itself in its modinfo.ini, for the panel.
+struct ModAbout {
+    std::string author = {}, version = {}, description = {};
+};
 // A mod variant: one folder of costume archives inside Wardrobe\_mods. Files: lower-case file name -> full path.
 struct Variant {
     std::string name;
@@ -151,6 +179,9 @@ struct Variant {
     bool tuckHair = false;   // modinfo.ini Tuckhair=yes: another wearer's hair goes inside its collar or scarf (outfit_model.h tuck_hair)
     std::string figure = {}; // modinfo.ini Figure=150,95,105,110,100: the body shape it is worn with until another is set for it (figure.h)
     std::string hair = {};   // modinfo.ini Hair=27,28,34 [opacity in %]: the wearer's hair color until her Hair part is set by hand (outfit_hair)
+    int wet = -1;            // modinfo.ini Wetness=40: how wet it looks until its slider is moved, in %; -1: as the wearer's other clothes
+    std::vector<std::pair<std::string, std::string>> parts = {}, tints = {}; // modinfo.ini Part.<name>=, Tint.<texture>=, as in a saved preset: until set by hand
+    ModAbout about = {}; // of the nearest modinfo.ini, which most mods have above their nativePC folder
 };
 inline bool variant_covers(const Variant &v, int character, int costume) {
     for (const auto &f : v.files) {
@@ -170,7 +201,7 @@ inline std::string variant_name(std::string relative) {
 // The INI sections kept for the panel, parts.cpp and outfit.cpp: any other is gone after the next save.
 inline bool kept_section(const std::string &name) {
     std::string low = lower(name);
-    for (const char *own : {"panel", "preset", "preset shuffle off", "preset removed", "stocking preset", "stocking shuffle off", "shuffle off", "outfit", "wear", "figure", "figures", "briefs", "stockings"})
+    for (const char *own : {"panel", "preset", "preset shuffle off", "preset removed", "stocking preset", "stocking shuffle off", "shuffle off", "outfit", "wear", "wet", "figure", "figures", "briefs", "stockings"})
         if (low == own)
             return true;
     return low.compare(0, 6, "parts ") == 0 || low.compare(0, 5, "tint ") == 0;
@@ -178,8 +209,23 @@ inline bool kept_section(const std::string &name) {
 // The entry `step` (-1, 1) from `at` in a list of `count`, around its ends.
 inline size_t step_choice(size_t at, size_t count, int step) { return count ? (at + (step < 0 ? count - 1 : 1)) % count : 0; }
 // "(shuffle)" as a costume's mod: another of its mods or the game's own ("original") at every load (RE5 Wardrobe),
-// kept in [Mods]; a mod or "original" can be left out ([Shuffle off]).
-static const char *const kModShuffle = "(shuffle)", *const kModOriginal = "original";
+// kept in [Mods]; a mod or "original" can be left out ([Shuffle off]). It draws outfits too (another costume's mod, or a
+// costume of the game's): kShuffleOutfit and the [Outfit] value in its pool; the one drawn stands in [Outfit], as one chosen.
+static const char *const kModShuffle = "(shuffle)", *const kModOriginal = "original", *const kShuffleOutfit = "<outfit> ";
+inline bool shuffle_outfit(const std::string &entry) { return entry.compare(0, strlen(kShuffleOutfit), kShuffleOutfit) == 0; }
+// How often each costume came on, for the shuffles: its body archive was opened, or its player was made with the archive
+// the game still had (a checkpoint started again reads only the archives that changed). An open and the player made after
+// it are one load.
+struct CostumeLoads {
+    std::map<int, unsigned> count;
+    std::set<int> opened; // and its player not made yet
+    void open(int costume) { count[costume]++, opened.insert(costume); }
+    void made(int costume) { count[costume] += opened.erase(costume) ? 0 : 1; }
+    unsigned of(int costume) const {
+        auto it = count.find(costume);
+        return it == count.end() ? 0 : it->second;
+    }
+};
 // The selection worn: a shuffled costume wears the mod drawn for it, or the game's files before the first draw.
 inline std::map<int, std::string> worn_selection(const std::map<int, std::string> &chosen, const std::map<int, std::string> &drawn) {
     std::map<int, std::string> out;
@@ -192,8 +238,9 @@ inline std::map<int, std::string> worn_selection(const std::map<int, std::string
     }
     return out;
 }
-// A modinfo.ini line's value ("key = value", UTF-8 or UTF-16 LE), empty without one.
-inline std::string modinfo_value(std::string text, const std::string &key) {
+// The "key = value" lines of a modinfo.ini (UTF-8 or UTF-16 LE).
+inline std::vector<std::pair<std::string, std::string>> modinfo_rows(std::string text) {
+    std::vector<std::pair<std::string, std::string>> rows;
     if (text.size() >= 2 && (uint8_t)text[0] == 0xff && (uint8_t)text[1] == 0xfe) { // UTF-16 LE: the ASCII bytes
         std::string narrow;
         for (size_t i = 2; i < text.size(); i += 2)
@@ -206,17 +253,37 @@ inline std::string modinfo_value(std::string text, const std::string &key) {
         size_t end = std::min(text.find('\n', at), text.size()), eq = text.find('=', at);
         std::string k = eq < end ? text.substr(at, eq - at) : "";
         k.erase(0, k.find_first_not_of(" \t")), k.erase(k.find_last_not_of(" \t") + 1);
-        if (eq < end && lower(k) == key) {
+        if (eq < end) {
             std::string v;
             for (char c : text.substr(eq + 1, end - eq - 1))
                 if ((uint8_t)c >= 0x20)
                     v += c;
             v.erase(0, v.find_first_not_of(' ')), v.erase(v.find_last_not_of(' ') + 1);
-            return v;
+            rows.emplace_back(k, v);
         }
         at = end + 1;
     }
-    return std::string();
+    return rows;
+}
+// One line's value, empty without one.
+inline std::string modinfo_value(const std::string &text, const std::string &key) {
+    for (const auto &r : modinfo_rows(text))
+        if (lower(r.first) == key)
+            return r.second;
+    return {};
+}
+// A modinfo.ini's version as it is shown: "version: 1" and "1" as "v1", "v1.0" and "Alpha" as they are.
+inline std::string modinfo_version(std::string text) {
+    if (lower(text.substr(0, 7)) == "version")
+        text.erase(0, text.find_first_not_of(": \t", 7));
+    return !text.empty() && isdigit((unsigned char)text[0]) ? "v" + text : text;
+}
+// "40" or "40 %" as 0 to 100, -1 for anything else.
+inline int percent_value(const std::string &text) {
+    int percent;
+    char sign = '%', tail;
+    const int read = sscanf(text.c_str(), "%d %c %c", &percent, &sign, &tail);
+    return (read == 1 || read == 2) && sign == '%' ? std::clamp(percent, 0, 100) : -1;
 }
 // A Fluffy Mod Manager option's name from its modinfo.ini ("name=", led by "addonfor=" when there is one; UTF-8 or
 // UTF-16 text), or empty (RE5 Wardrobe mod_packages.h).

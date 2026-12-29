@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdio>
 #include <set>
+#include <thread>
 #include "archive_files.h"
 #include "figure.h"
 #include "cache_evict.h"
@@ -57,16 +58,23 @@ static void set_status(const std::string &s) {
     locked([&] { return status = s, 0; });
     log_line(("Parts: " + s).c_str());
 }
-// The worker's progress for the panel: a change asked (parts_changed) and not yet handled, its step and how far.
-static volatile LONG asked = 1, handled = 0, stepDone = 0, stepTotal = 0;
+// The worker's progress for the panel: a change asked (parts_changed) and not yet handled, its step and how far, and the
+// costume something was last made for in this pass (character << 8 | costume, 0xff: any; -1: nothing made).
+static volatile LONG asked = 1, handled = 0, stepDone = 0, stepTotal = 0, making = -1;
 static const char *volatile stepName = "Starting";
 static void step(const char *name, LONG done, LONG total) {
     stepName = name, InterlockedExchange(&stepTotal, total), InterlockedExchange(&stepDone, done);
 }
-bool parts_progress(const char *&name, float &fraction) {
-    if (asked == handled)
+void parts_making(const std::string &archive) {
+    const ArchiveName a = archive_owner(archive);
+    if (a.character >= 0)
+        InterlockedExchange(&making, a.character << 8 | (a.costume & 0xff));
+}
+bool parts_progress(const char *&name, float &fraction, int &character, int &costume) {
+    const LONG total = stepTotal, who = making;
+    if (asked == handled || who < 0)
         return false;
-    LONG total = stepTotal;
+    character = who >> 8, costume = (who & 0xff) == 0xff ? -1 : who & 0xff;
     name = stepName, fraction = total > 0 ? (float)stepDone / total : 0;
     return true;
 }
@@ -76,11 +84,37 @@ void parts_clear_cache() {
     parts_changed();
 }
 void parts_changed() {
+    deborah_left();
+    parts_ask();
+}
+void parts_ask() {
+    wet_changed(); // another costume or mod: as wet as it is set for that one
     InterlockedExchange(&fullPass, 1);
     InterlockedIncrement(&asked);
     locked([&] { return textureLists.clear(), 0; }); // a mod selection may have changed the files
     if (wake)
         SetEvent(wake);
+}
+static HANDLE workerThread;
+static volatile LONG besideId; // run_pass's second thread; 0: none now
+static void worker_priority(int priority) {
+    SetThreadPriority(workerThread, priority);
+    const DWORD id = (DWORD)besideId;
+    if (HANDLE h = id ? OpenThread(THREAD_SET_INFORMATION, FALSE, id) : nullptr)
+        SetThreadPriority(h, priority), CloseHandle(h);
+}
+// Until all that was asked by now is made; false: not within `ms`. For the game's loader thread, which holds nothing the worker needs.
+bool parts_wait(DWORD ms) {
+    const LONG want = asked;
+    const DWORD from = GetTickCount();
+    auto done = [&] { return handled - want >= 0; };
+    if (done() || !workerThread)
+        return done();
+    while (!done() && GetTickCount() - from < ms)
+        worker_priority(THREAD_PRIORITY_NORMAL), Sleep(15); // again each time: the second thread comes and goes
+    worker_priority(THREAD_PRIORITY_BELOW_NORMAL);
+    log_line(("Parts: a load waited " + std::to_string(GetTickCount() - from) + " ms" + (done() ? "" : ", not ready: the game's costume")).c_str());
+    return done();
 }
 static std::wstring serve_from(const std::map<std::string, Served> &made, const std::string &file, const std::wstring &variant) {
     return locked([&] {
@@ -181,6 +215,8 @@ const std::vector<PartDef> *part_defs(int character, uint8_t costume) {
         std::map<std::string, std::wstring> composed = outfit_files();
         auto file = files.empty() ? composed.end() : composed.find(files[0].file);
         std::wstring key = file == composed.end() ? (outfit_from_mod(character, costume) ? std::wstring() : folder) : file->second + L"|" + std::to_wstring(donor << 8 | donorCostume);
+        if (!key.empty())
+            key += L"|" + wide(seen_mod(character, costume)); // whose Part. rows it starts with: none under a costume of the game's
         const std::vector<PartDef> *made = key.empty() ? nullptr : locked([&] { auto it = outfitParts.find(key); return it == outfitParts.end() ? nullptr : &it->second; });
         if (made)
             return made->empty() ? nullptr : made;
@@ -191,6 +227,7 @@ const std::vector<PartDef> *part_defs(int character, uint8_t costume) {
             std::vector<PartDef> m = brings ? merged_parts(character, costume, mod->parts, "..\\..\\..\\_mods\\" + utf8(folder.substr(mods.size())) + "\\")
                                             : merged_parts(character, costume, theirs == partData.end() ? std::vector<PartDef>() : theirs->second,
                                                            "..\\..\\" + std::string(kCharacterInfo[donor].key) + "\\" + (d ? d->suffix : "") + "\\");
+            start_parts(m, outfit_parts_rows(character, costume));
             made = locked([&] { return &(outfitParts[key] = std::move(m)); });
             return made->empty() ? nullptr : made;
         } // else the receiver's own until then
@@ -330,10 +367,11 @@ void set_stockings_debug(bool on) {
 // color, unless she tinted that map by hand.
 std::vector<PartState> part_states(int character, uint8_t costume) {
     const std::vector<PartDef> *defs = part_defs(character, costume);
-    const CostumeInfo *info = find_costume(character, costume);
+    const uint8_t shown = shown_costume(character, costume);
+    const CostumeInfo *info = find_costume(character, shown);
     if (!defs || !info)
         return {};
-    const std::string tag = look_tag(character, costume);
+    const std::string tag = look_tag(character, shown);
     std::string hair = outfit_hair(character, costume);
     if (!hair.empty())
         for (const auto &r : ini_rows(tint_section(kCharacterInfo[character].key, info->suffix) + tag))
@@ -372,10 +410,11 @@ static std::vector<Wish> wishes() {
             const CostumeInfo &info = kCharacterInfo[c].costumes[i];
             Wish w;
             w.character = c, w.costume = info.id;
+            const uint8_t shown = shown_costume(c, info.id); // whose colors and stockings it shows
             w.defs = part_defs(c, info.id);
             if (w.defs)
-                w.states = part_states(c, info.id), w.places = moved_maps(*w.defs, w.states, wearer_name(c, info.id));
-            for (const auto &r : ini_rows(tint_section(kCharacterInfo[c].key, info.suffix) + look_tag(c, info.id))) {
+                w.states = part_states(c, info.id), w.places = moved_maps(*w.defs, w.states, wearer_name(c, shown));
+            for (const auto &r : tint_rows(ini_rows(tint_section(kCharacterInfo[c].key, find_costume(c, shown)->suffix) + look_tag(c, shown)), outfit_tint_rows(c, info.id))) {
                 float color[3], brightness, rgb[3], opacity;
                 bool paint = false;
                 if (tint_controls_parse(r.second, color, brightness, rgb, &opacity, &paint) && paint)
@@ -397,7 +436,7 @@ static std::vector<Wish> wishes() {
                 const ModData *mod = mod_data(folder);
                 if (mod && w.legs == &mod->legs)
                     w.legsFolder = folder;
-                w.stocking = stocking_look(c, info.id);
+                w.stocking = stocking_look(c, shown);
                 w.stocking.debug = stockings_debug();
                 if ((w.stocking.stretch > 0 || w.stocking.ownBody || w.stocking.ownGlove) && figure::shapeable(c))
                     w.shape = figure_choice(c, info.id);
@@ -414,7 +453,7 @@ static std::vector<Wish> wishes() {
 static std::vector<Wish> cutscene_hair() {
     std::vector<Wish> out;
     for (int c = 0; c < kCharacters; c++) {
-        const uint8_t worn = story_choice(c);
+        const uint8_t worn = chosen_costume(c);
         const std::vector<PartDef> *defs = find_costume(c, worn) ? part_defs(c, worn) : nullptr;
         for (int i = 0; defs && i < kCharacterInfo[c].costumeCount; i++) {
             Wish w;
@@ -627,8 +666,8 @@ static std::shared_ptr<const std::vector<uint8_t>> set_mrl(int character, uint8_
     return nullptr;
 }
 // The plan of one archive: per texture entry the paint of its owner costume, else (a shared texture set) a borrower's
-// for its head textures.
-static std::map<size_t, TexturePaint> plan_of(const std::string &file, const std::vector<ArcEntry> &entries, const std::vector<Wish> &all) {
+// for its head textures. `by`: the wish painting the first of them, or null.
+static std::map<size_t, TexturePaint> plan_of(const std::string &file, const std::vector<ArcEntry> &entries, const std::vector<Wish> &all, const Wish *&by) {
     std::vector<std::pair<int, uint8_t>> costumes;
     for (const Wish &w : all)
         costumes.emplace_back(w.character, w.costume);
@@ -638,7 +677,7 @@ static std::map<size_t, TexturePaint> plan_of(const std::string &file, const std
             for (size_t k : paint_order(file, entries[i].path, costumes)) {
                 TexturePaint p;
                 if (paint_of(all[k], entries[i].path, p)) {
-                    plan[i] = p;
+                    plan[i] = p, by = by ? by : &all[k];
                     break;
                 }
             }
@@ -685,7 +724,34 @@ static std::set<std::string> everPainted; // worker: lower-case paths painted th
 static void run_pass(std::set<std::wstring> &inUse, bool reload) {
     locked([&] { return textureLists.clear(), 0; }); // the Tint lists and outfit parts read the composed files
     wear_pass(inUse);   // and of a chosen state of wear's texture sets
-    figure_pass(inUse); // and of the figures dressed in another costume
+    // The figures dressed in another costume and the cutscenes' faces, on a thread beside this: nothing below reads them before `faces`
+    // is waited for, and they read nothing of what it makes.
+    std::set<std::wstring> facesInUse;
+    auto make_faces = [&] {
+        try {
+            figure_pass(facesInUse);
+        } catch (const std::exception &e) { // bad_alloc in a 32-bit game: the figures and faces of the last pass stay
+            log_line((std::string("Figures: ") + e.what()).c_str());
+        }
+    };
+    struct Beside {
+        std::thread thread;
+        void wait() {
+            if (thread.joinable())
+                thread.join();
+        }
+        ~Beside() { wait(); }
+    } faces;
+    try {
+        const int priority = GetThreadPriority(GetCurrentThread());
+        faces.thread = std::thread([&, priority] {
+            SetThreadPriority(GetCurrentThread(), priority), InterlockedExchange(&besideId, (LONG)GetCurrentThreadId());
+            make_faces();
+            InterlockedExchange(&besideId, 0);
+        });
+    } catch (const std::exception &) { // no thread to be had
+        make_faces();
+    }
     std::vector<Wish> all = wishes(), hair = cutscene_hair();
     std::map<std::string, std::wstring> redirects = mod_redirects(), unworn = wear_files(); // no mod or outfit on what is not worn
     std::map<std::string, Served> next, nextHair;
@@ -699,7 +765,7 @@ static void run_pass(std::set<std::wstring> &inUse, bool reload) {
             if (!a.borrowed && a.file.compare(0, 6, "upltex") == 0)
                 sets.insert(a.file);
     for (const Wish &w : hair)
-        for (const CostumeArchive &a : costume_archives(w.character, story_choice(w.character)))
+        for (const CostumeArchive &a : costume_archives(w.character, chosen_costume(w.character)))
             sets.erase(a.file); // she wears it: served with all her colors
     std::set<std::string> figures, plain; // the open figure's: of `files`, and those with nothing to paint now
     if (reload)
@@ -709,6 +775,7 @@ static void run_pass(std::set<std::wstring> &inUse, bool reload) {
     std::vector<std::string> order(files.begin(), files.end());
     std::stable_partition(order.begin(), order.end(), [&](const std::string &file) { return figures.count(file) > 0; });
     auto figure_ready = [&] {
+        faces.wait(); // the figure's own archive is among them
         locked([&] {
             for (const std::string &file : figures)
                 if (auto hit = next.find(file); hit != next.end())
@@ -738,7 +805,8 @@ static void run_pass(std::set<std::wstring> &inUse, bool reload) {
             uint64_t size = 0;
             if (!f.ok() || !read_table(f, entries, size))
                 continue;
-            std::map<size_t, TexturePaint> plan = plan_of(file, entries, aside ? hair : all);
+            const Wish *by = nullptr;
+            std::map<size_t, TexturePaint> plan = plan_of(file, entries, aside ? hair : all, by);
             if (plan.empty())
                 continue;
             for (const auto &p : plan) // a borrowed set's other wearers may read it with these colors on
@@ -749,6 +817,7 @@ static void run_pass(std::set<std::wstring> &inUse, bool reload) {
                 touch(target);
             } else {
                 std::string why;
+                parts_making(by ? body_archive(by->character, by->costume) : file); // a borrowed set: for its borrower
                 set_status("Recoloring " + file);
                 if (!compose(source, entries, plan, target, why)) {
                     failed++;
@@ -764,6 +833,8 @@ static void run_pass(std::set<std::wstring> &inUse, bool reload) {
             log_line(("Parts: " + file + ": " + e.what()).c_str());
         }
     }
+    faces.wait();
+    inUse.insert(facesInUse.begin(), facesInUse.end());
     const unsigned count = (unsigned)(next.size() + nextHair.size());
     locked([&] { return served.swap(next), servedHair.swap(nextHair), 0; });
     if (reload)
@@ -889,6 +960,7 @@ static void live_pass(const std::vector<Wish> &all) {
     std::set<std::string> seen;
     std::map<int, std::string> chosen = mod_choices();
     struct Todo {
+        std::pair<int, uint8_t> costume;
         std::wstring source;
         ArcEntry e;
         std::string want;
@@ -928,13 +1000,15 @@ static void live_pass(const std::vector<Wish> &all) {
                     want = "mod " + utf8(source) + "|" + want;
                 auto look = looks.find(key);
                 if (live_send(want, look == looks.end() ? nullptr : &look->second, paintable(w, e.path) || everPainted.count(key) || fromMod))
-                    todo.push_back(Todo{source, e, want, p});
+                    todo.push_back(Todo{shown[si], source, e, want, p});
             }
         }
     unsigned sent = 0;
     for (size_t i = 0; i < todo.size(); i++) {
         const Todo &t = todo[i];
         step("Painting", (LONG)i, (LONG)todo.size());
+        if (t.p.any()) // the mod's or the game's own texture put back is no work to wait for
+            parts_making(body_archive(t.costume.first, t.costume.second));
         try {
             File f(open_unhooked(t.source, false));
             auto tex = std::make_shared<std::vector<uint8_t>>();
@@ -1078,7 +1152,11 @@ static DWORD WINAPI worker(void *) {
             untidy = tidy_cache(inUse);
             continue;
         }
-        Sleep(400); // a burst of changes is composed once
+        if (!fullPass)
+            Sleep(400); // a load: its textures come one after another
+        LONG last = asked - 1;
+        for (int i = 0; fullPass && i < 8 && last != asked; i++) // a burst of changes is composed once, 150 ms after the last
+            last = asked, Sleep(150);
         ResetEvent(wake);
         LONG now = asked;
         bool full = InterlockedExchange(&fullPass, 0) != 0; // not for a blink or a load: the archives are as they were
@@ -1094,8 +1172,10 @@ static DWORD WINAPI worker(void *) {
             log_line((std::string("Live: ") + e.what()).c_str());
         }
         if (full)
-            run_pass(inUse, reload || (shape && !bodyWaits.empty() && figure_open() >= 0)), untidy = tidy_cache(inUse);
-        InterlockedExchange(&handled, now);
+            run_pass(inUse, reload || (shape && !bodyWaits.empty() && figure_open() >= 0));
+        InterlockedExchange(&making, -1), InterlockedExchange(&handled, now); // all is made: nobody waits for the tidying
+        if (full)
+            untidy = tidy_cache(inUse);
     }
 }
 void parts_start() {
@@ -1103,8 +1183,7 @@ void parts_start() {
     CreateDirectoryW(cache_folder().c_str(), nullptr);
     load_part_data(); // before the panel or the worker read it; never changed after
     wake = CreateEventW(nullptr, TRUE, TRUE, nullptr);
-    HANDLE t = wake ? CreateThread(nullptr, 0, worker, nullptr, 0, nullptr) : nullptr;
-    if (!t)
-        return set_status("could not start; parts disabled");
-    CloseHandle(t);
+    workerThread = wake ? CreateThread(nullptr, 0, worker, nullptr, 0, nullptr) : nullptr;
+    if (!workerThread)
+        set_status("could not start; parts disabled");
 }

@@ -118,6 +118,7 @@ inline std::string outfit_format(int character, uint8_t costume) {
     return c ? std::string(kCharacterInfo[character].key) + "." + c->suffix : std::string();
 }
 // A costume mod's body as the donor: "Sherry.Europe@<mod variant>" (the same character's other costumes only).
+inline std::string outfit_value(int character, uint8_t costume, const std::string &mod) { return outfit_format(character, costume) + (mod.empty() ? "" : "@" + mod); }
 inline std::string outfit_mod_of(const std::string &s) {
     size_t at = s.find('@');
     return at == std::string::npos ? std::string() : s.substr(at + 1);
@@ -198,6 +199,8 @@ struct PlanEntry {
     size_t index;
     ArcEntry entry; // path and type as written; sizeField kept from the source
     std::vector<uint8_t> data; // new data (unpacked), source -1 only
+    std::string file = {};     // or it is packed already: this whole file, `length` bytes (linked.cpp keep_blob); entry.size as unpacked
+    size_t length = 0;
 };
 typedef std::function<bool(int source, size_t index, std::vector<uint8_t> &out)> Unpack;
 // `base`'s archive with `over`'s files in place of its own of the same path and type, then the files only `over` has:
@@ -301,6 +304,8 @@ inline bool plan_swap(const Sources &src, const Unpack &unpack, Plan &out, std::
     if (rbody.empty() || dbody.empty())
         return why = "no body model", false;
     std::map<uint32_t, std::string> rchains = chain_paths(recv), dchains = chain_paths(donor);
+    if (!rchains.count(kCclType) && rchains.count(kChainType)) // a donor's own goes where the game has them: beside the chain
+        rchains[kCclType] = rchains[kChainType];
     typedef std::pair<uint32_t, std::string> Key;
     std::vector<std::pair<Key, std::pair<int, size_t>>> donorBody; // first-seen order, last value (a Python dict)
     auto put = [&](const Key &k, int source, size_t index, bool replace) {
@@ -875,14 +880,16 @@ inline bool plan_complete_sets(Plan &plan, const Sources &src, const Unpack &unp
 }
 
 // Writes the composed archive: copied entries keep their packed bytes, new data is stored (zlib, uncompressed).
-// `read(source, offset, n, out)` reads the source archives' bytes.
+// `read(source, offset, n, out)` reads the source archives' bytes, `link` takes what is a file already.
 template <typename Read, typename Write>
-inline bool write_plan(const std::vector<PlanEntry> &plan, const Sources &sources, Read read, Write write) {
+inline bool write_plan(const std::vector<PlanEntry> &plan, const Sources &sources, Read read, Write write, const LinkFile &link = nullptr) {
     std::vector<ArcEntry> entries;
     std::vector<std::vector<uint8_t>> stored(plan.size());
     for (size_t i = 0; i < plan.size(); i++) {
         ArcEntry e = plan[i].entry;
-        if (plan[i].source < 0) {
+        if (!plan[i].file.empty()) {
+            e.packed = plan[i].length, e.sizeField = (e.sizeField & 0xe0000000u) | (uint32_t)e.size;
+        } else if (plan[i].source < 0) {
             stored[i] = zlib_stored(plan[i].data.data(), plan[i].data.size());
             e.packed = stored[i].size(), e.size = plan[i].data.size();
             e.sizeField = (e.sizeField & 0xe0000000u) | (uint32_t)plan[i].data.size();
@@ -898,7 +905,7 @@ inline bool write_plan(const std::vector<PlanEntry> &plan, const Sources &source
     std::vector<uint8_t> buf;
     for (size_t i = 0; i < plan.size(); i++) {
         if (plan[i].source < 0) {
-            if (!write(stored[i].data(), stored[i].size()))
+            if (!(plan[i].file.empty() ? write(stored[i].data(), stored[i].size()) : link(plan[i].file, plan[i].length)))
                 return false;
             continue;
         }

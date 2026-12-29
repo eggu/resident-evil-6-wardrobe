@@ -11,6 +11,7 @@
 #include <memory>
 #include "../src/figure.h"
 #include "../src/fit.h"
+#include "../src/passenger.h"
 #include "../src/parts.h"
 
 static bool slurp(const std::string &path, std::vector<uint8_t> &out) {
@@ -148,6 +149,8 @@ int main(int argc, char **argv) {
                                     src.acHead >= 0 ? acName : "", argv[4][0] == '-' ? -1 : atof(argv[4]), true, fit::neck_of(from, to)))
             return fprintf(stderr, "head: %s\n", why.c_str()), 1;
         printf("head: %d vertices tucked\n", tucked);
+        if (passenger::carried_in(outfit::body_path(*tables[0])) && !passenger::plan_carry(plan, src, unpack, why))
+            return fprintf(stderr, "%s\n", why.c_str()), 1;
         std::string headName = recvName.substr(0, 5) + "Head" + recvName.substr(5);
         if (getenv("ALIAS") && !outfit::plan_alias_textures(plan, src, unpack, getenv("ALIAS"), {headName, src.acHead >= 0 ? acName : ""}, why))
             return fprintf(stderr, "alias: %s\n", why.c_str()), 1;

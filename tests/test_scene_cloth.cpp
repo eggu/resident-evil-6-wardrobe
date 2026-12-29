@@ -14,22 +14,27 @@ int main() {
     uint32_t ms = 1000;
     Watch w;
     assert(w.jumped(stand, ms) && !w.jumped(stand, ms += 16)); // the first frame, then nothing
+    assert(!w.playing); // the first frame of all: worked out at once
     Stance now = stand;
     for (int i = 0; i < 30; i++) // a fast fall, and a fast knee
         now.hips.y -= 10, now.seen[2].z += 9, assert(!w.jumped(now, ms += 16));
     now.hips.x += 2000; // the next shot, elsewhere
-    assert(w.jumped(now, ms += 16) && !w.jumped(now, ms += 16));
+    assert(w.jumped(now, ms += 16) && w.playing && !w.jumped(now, ms += 16)); // more frames come: its steps are spread
     now.seen[3].z += 25; // there, in another pose
     assert(w.jumped(now, ms += 16));
     now.seen[0] = {-40, 0, 0}, now.seen[1] = {0, 0, -40}; // or turned round
     assert(w.jumped(now, ms += 16));
     assert(!w.jumped(now, ms += 5000)); // stopped, and running again where it was
     now.seen[2].y += 6; // the timeline moved a little while it stood: the second frame let through shows it
-    assert(w.jumped(now, ms += 16));
+    assert(w.jumped(now, ms += 16) && !w.playing);
+    now.seen[2].y += 30; // and dragged on, frame by frame: any may be the last
+    assert(w.jumped(now, ms += 16) && !w.playing);
     for (int i = 0; i < 12; i++)
         assert(!w.jumped(now, ms += 16));
     now.seen[2].y += 6;
     assert(!w.jumped(now, ms += 16)); // while it runs on, no jump
+    now.seen[2].y += 30;
+    assert(w.jumped(now, ms += 16) && w.playing); // and a cut is one again
     Watch fall; // a hitch while she falls: hung once, not on every frame after it
     int settled = 0;
     now = stand, fall.jumped(now, ms = 0);
@@ -61,5 +66,29 @@ int main() {
             assert(near(back1[4 * a] * big[4 * b] + back1[4 * a + 1] * big[4 * b + 1] + back1[4 * a + 2] * big[4 * b + 2], a == b));
     const Vec down = along(big, {0, -980, 0}), back = within(over, down);
     assert(near(down.y / 980, -std::cos(lean)) && near(down.z / 980, -std::sin(lean)) && near(back.y / 980, -1) && near(back.z / 980, 0));
+    // the steps of the cloth's settling: all of them, over as many frames as the setting has, or at once
+    for (const Settling &how : kSettlings) {
+        Steps s;
+        assert(s.next(how.each, false) == 0 && s.next(how.each, true) == 0); // no jump yet: the solver's own clock
+        s.left = how.all;
+        uint32_t done = s.next(how.first, false), frames = 1;
+        assert(done == how.first);
+        for (; s.left && frames < 100; frames++)
+            done += s.next(how.each, false);
+        assert(done == how.all && frames == (how.each ? 3u : 1u) && s.next(how.each, false) == 0);
+        s.left = how.all, s.next(how.first, false);
+        const uint32_t rest = s.left; // the frames stop on the way: the next one has what is left
+        assert(s.next(how.each, true) == rest && !s.left);
+    }
+    assert(std::string(kSettlings[0].name) == "Spread");
+    // two columns of one cloth: back at their distance, from too far, too near and on the spot, the middle where it was
+    Vec p = {0, 0, 0}, q = {8, 0, 6};
+    tie(p, q, 4);
+    assert(near(apart(p, q), 4) && near(p.x + q.x, 8) && near(p.z + q.z, 6) && near(p.x, 2.4f) && p.y == 0);
+    tie(p, q, 5), assert(near(apart(p, q), 5));
+    q = p, tie(p, q, 5), assert(p.x == q.x && std::isfinite(p.x));
+    // and two columns apart: only from too near, and no further than it may fold
+    p = {0, 0, 0}, q = {8, 0, 0}, keep_open(p, q, 10), assert(p.x == 0 && q.x == 8);
+    q.x = 2, keep_open(p, q, 10), assert(near(apart(p, q), 7) && near(p.x + q.x, 2));
     puts("test_scene_cloth: ok");
 }

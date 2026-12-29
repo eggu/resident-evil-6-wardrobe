@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Builds the release zips into dist/, each laid out from the game folder (unzip into the folder holding BH6.exe):
 
-  RE6.Wardrobe-<version>.zip              the mod with its stockings: the ASI, the INI and Wardrobe\\
+  RE6.Wardrobe-<version>.zip              the mod with its stockings: the ASI, the INI and Wardrobe\\, with the stocking
+                                          maps the separately released outfits share (Wardrobe\\_skins)
   RE6.Wardrobe.NoStockings-<version>.zip  the mod alone (RE5 Wardrobe's NoStockings): without the stocking library
                                           (Wardrobe\\_stockings_lib), the costumes' stocking data (stockings.ini and its
-                                          .coord/.crotch/.body maps in Wardrobe\\_parts) and the stocking sample
+                                          .coord/.crotch/.body maps, _skins' too) and the stocking sample
                                           presets (Wardrobe\\_presets\\*.samples.ini). The Stockings section then does
                                           not show (src/stockings_panel.cpp: no stocking data).
 
@@ -31,8 +32,6 @@ def stocking_file(rel: str) -> bool:
 def files():
     for path in [dist / 'RE6.Wardrobe.asi', dist / 'RE6.Wardrobe.ini', *sorted((dist / 'Wardrobe').rglob('*'))]:
         rel = path.relative_to(dist).as_posix()
-        if rel.startswith('Wardrobe/_skins/') and path.suffix != '.skin':
-            continue  # the outfits' stocking maps, released with them
         if path.is_file() and '.DS_Store' not in rel:
             yield rel, path
     for name in DOCS:
@@ -56,6 +55,9 @@ def main() -> None:
         raise SystemExit('a development build: run build.py without --dev')
     full = write(f'RE6.Wardrobe-{version}.zip', lambda rel: True)
     lite = write(f'RE6.Wardrobe.NoStockings-{version}.zip', lambda rel: not stocking_file(rel))
+    with zipfile.ZipFile(full) as z:  # the stocking maps the outfits share: their own zips leave them to this one
+        for kind in ('coord', 'crotch', 'body'):
+            assert any(re.fullmatch(rf'Wardrobe/_skins/[0-9a-f]{{8}}\.{kind}\.z', n) for n in z.namelist()), f'no shared {kind} map'
     with zipfile.ZipFile(lite) as z:
         left = [n for n in z.namelist() if stocking_file(n)]
         assert not left, left

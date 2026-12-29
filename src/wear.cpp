@@ -135,7 +135,7 @@ static bool compose_costume(int c, uint8_t id, int k, std::map<std::string, std:
         std::wstring target = cache_folder() + L"\\" + wide(file.substr(0, file.size() - 4) + ".wear." + hex + ".arc");
         if (cache_ready(target))
             touch(target);
-        else if (!compose_state(setPath, n, chosenPath, k, target, why))
+        else if (parts_making(file), !compose_state(setPath, n, chosenPath, k, target, why))
             return false;
         next[file] = target;
         inUse.insert(target);

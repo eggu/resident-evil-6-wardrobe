@@ -111,6 +111,12 @@ bool painted_texture(File &in, const ArcEntry &e, const TexturePaint &paint, std
     keep_painted(kept, tex);
     return true;
 }
+static ArcReplacement replacement(const std::vector<uint8_t> &data) {
+    ArcReplacement out{zlib_stored(data.data(), data.size()), data.size()};
+    if (keep_blob(out.packed, out.file))
+        out.length = out.packed.size(), out.packed = {};
+    return out;
+}
 // Writes the recolored copy of `source` to `target` (through a .tmp file); false with the reason in `why`.
 bool compose(const std::wstring &source, const std::vector<ArcEntry> &entries, const std::map<size_t, TexturePaint> &plan,
                     const std::wstring &target, std::string &why) {
@@ -126,16 +132,31 @@ bool compose(const std::wstring &source, const std::vector<ArcEntry> &entries, c
             auto unpack = [&](const ArcEntry &x, std::vector<uint8_t> &o) { return in.read(x.offset, x.packed, packed) && zlib_inflate(packed.data(), packed.size(), x.size, o); };
             if (!make_entry(entries, p.first, p.second, unpack, tex))
                 return why = "the model could not be read", false;
-            replaced[p.first] = ArcReplacement{zlib_stored(tex.data(), tex.size()), tex.size()};
+            replaced[p.first] = replacement(tex);
+            continue;
+        }
+        // The body, its texture sets and the hands hold the same map: one painted before, by where its packed bytes lie and the paint.
+        static std::map<std::string, ArcReplacement> before; // the worker's; files, no data
+        arclink::Source from;
+        uint64_t at = 0;
+        const std::string key = in.locate(e.offset, e.packed, from, at) ? from.path + "|" + std::to_string(from.size) + "|" + std::to_string(from.time) + "|" +
+                                                                             std::to_string(at) + "|" + std::to_string(e.packed) + "|" + p.second.key : "";
+        const auto hit = before.find(key);
+        if (hit != before.end() && blob_there(hit->second.file, hit->second.length)) {
+            replaced[p.first] = hit->second;
             continue;
         }
         if (!painted_texture(in, e, p.second, tex))
             return why = "a texture could not be read", false;
-        replaced[p.first] = ArcReplacement{zlib_stored(tex.data(), tex.size()), tex.size()};
+        const ArcReplacement &made = replaced[p.first] = replacement(tex);
+        if (before.size() > 500)
+            before.clear();
+        if (!key.empty() && !made.file.empty())
+            before[key] = made;
     }
     ArcWriter out(target);
     if (!arc_rebuild(entries, replaced, [&](size_t at, size_t n, std::vector<uint8_t> &b) { return out.copy(in, at, n, b); },
-                     [&](const uint8_t *p, size_t n) { return out.write(p, n); }) ||
+                     [&](const uint8_t *p, size_t n) { return out.write(p, n); }, [&](const std::string &file, size_t n) { return out.link(file, n); }) ||
         !out.finish())
         return why = "the cache file could not be written (disk full?)", false;
     return true;

@@ -66,7 +66,7 @@ struct Model {
         bonesAt = rd<uint32_t>(d, 0x24), groupsAt = rd<uint32_t>(d, 0x28), matsAt = rd<uint32_t>(d, 0x2c);
         rowsAt = rd<uint32_t>(d, 0x30), vb = rd<uint32_t>(d, 0x34), ib = rd<uint32_t>(d, 0x38), ibEnd = rd<uint32_t>(d, 0x3c);
         boxesAt = rowsAt + meshes * (uint32_t)kRow;
-        if (!nb || (size_t)bonesAt + 88u * nb + 4 > d.size() || (uint64_t)matsAt + materials * 4ull > d.size() || boxesAt + 4 > d.size() || ibEnd > d.size() || ib > ibEnd)
+        if (!nb || (size_t)bonesAt + 88u * nb + 4 > d.size() || (uint64_t)matsAt + materials * 4ull > d.size() || boxesAt + 4 > d.size() || ibEnd > d.size() || ib > ibEnd || vb > ib)
             return false;
         boxCount = rd<uint32_t>(d, boxesAt);
         // the game pads the indices to 4 bytes; a mod's tool may end them otherwise (Requiem Sherry: 2 bytes more)
@@ -108,10 +108,11 @@ struct Model {
     Vec3 position(size_t at) const {
         return {lo[0] + rd<int16_t>(d, at) * scale, lo[1] + rd<int16_t>(d, at + 2) * scale, lo[2] + rd<int16_t>(d, at + 4) * scale};
     }
-    // byte address of every vertex a mesh uses -> its material (each vertex once); `only`: these materials
+    // byte address of every vertex a mesh uses and its material (each vertex once, in the file's order); `only`: these materials
     // `drawnOnly`: not the hidden shells (Ada EX1's komono, Sherry EX1's pants: whole-body proxies)
-    std::map<size_t, uint32_t> vertices(const std::set<uint32_t> *only = nullptr, bool drawnOnly = false) const {
-        std::map<size_t, uint32_t> out;
+    std::vector<std::pair<size_t, uint32_t>> vertices(const std::set<uint32_t> *only = nullptr, bool drawnOnly = false) const {
+        std::vector<std::pair<size_t, uint32_t>> out;
+        std::vector<bool> seen(ib - vb);
         for (uint32_t i = 0; i < meshes; i++) {
             size_t o = row(i);
             uint32_t material = (rd<uint32_t>(d, o + 4) >> 12) & 0xfff;
@@ -120,10 +121,11 @@ struct Model {
             uint32_t stride = d[o + 10], off = rd<uint32_t>(d, o + 16), first = rd<uint32_t>(d, o + 24), n = rd<uint32_t>(d, o + 28);
             for (uint32_t k = 0; k < n; k++) {
                 size_t at = vb + off + (size_t)rd<uint16_t>(d, ib + (first + k) * 2) * stride;
-                if (at + 6 <= ib)
-                    out.emplace(at, material);
+                if (at + 6 <= ib && !seen[at - vb])
+                    seen[at - vb] = true, out.emplace_back(at, material);
             }
         }
+        std::sort(out.begin(), out.end());
         return out;
     }
     // Points over the drawn triangles of `only` (LOD 0) at most `step` apart, from height `fromY` up: a big triangle
@@ -586,7 +588,7 @@ inline long trim_below(std::vector<uint8_t> &model, double y) {
 // ---- neck graft ----
 static const double kAxisX = 0.0, kAxisZ = -1.0; // the neck axis, x and z
 static const double kTuck = 0.8;                  // how far the grafted neck goes under the donor's skin where both are
-inline double axis_r(const Vec3 &p) { return std::hypot(p.x - kAxisX, p.z - kAxisZ); }
+inline double axis_r(const Vec3 &p) { return std::sqrt((p.x - kAxisX) * (p.x - kAxisX) + (p.z - kAxisZ) * (p.z - kAxisZ)); }
 
 inline uint32_t crc32(const std::string &s) {
     uint32_t c = 0xffffffffu;
@@ -894,11 +896,19 @@ inline bool above_neck(const Vec3 &p, const Neck &n = {}) { return p.y >= n.nape
 // `m`: the model before; `at`: the vertices; `held` gets those at the cover's own height, moved or inside it already.
 inline int tuck_points(std::vector<uint8_t> &model, const Model &m, const std::set<size_t> &at, const std::vector<Vec3> &cover, double margin,
                        double below, const Neck &neck, int fade, std::set<size_t> *held = nullptr) {
+    double low = 1e9, high = -1e9; // what the vertices look at of the cover
+    for (const size_t v : at) {
+        const Vec3 p = m.position(v);
+        if (p.y < below && !above_neck(p, neck))
+            low = std::min(low, std::floor(p.y) - fade), high = std::max(high, std::floor(p.y) + 1);
+    }
     std::map<std::pair<int, int>, double> inside;
     for (const Vec3 &p : cover) {
-        auto b = bin_of(p);
-        auto hit = inside.find(b);
-        inside[b] = hit == inside.end() ? axis_r(p) : std::min(hit->second, axis_r(p));
+        if (p.y < low || p.y >= high)
+            continue;
+        const double r = axis_r(p);
+        const auto at = inside.emplace(bin_of(p), r);
+        at.first->second = std::min(at.first->second, r);
     }
     int moved = 0;
     for (const size_t v : at) {
@@ -1033,10 +1043,13 @@ inline int close_hem(std::vector<uint8_t> &model, const std::set<uint32_t> &mats
     for (const auto &e : edges)
         if (e.second == 1)
             open.insert(e.first.first), open.insert(e.first.second);
-    std::vector<Vec3> around;
+    struct Around {
+        double a, r, y; // direction, radius, height
+    };
+    std::vector<Around> around;
     for (const Vec3 &s : skin)
         if (s.y > kHemY - 4 && s.y < kNapeY && axis_r(s) < 16)
-            around.push_back(s);
+            around.push_back({std::atan2(s.x - kAxisX, s.z - kAxisZ), axis_r(s), s.y});
     int moved = 0;
     for (const auto &kv : m.vertices(&mats)) {
         Vec3 p = m.position(kv.first);
@@ -1044,10 +1057,10 @@ inline int close_hem(std::vector<uint8_t> &model, const std::set<uint32_t> &mats
             continue;
         double a = std::atan2(p.x - kAxisX, p.z - kAxisZ), r = axis_r(p), edge = 1e9;
         std::vector<std::pair<double, double>> ray; // the skin in this direction: radius, height
-        for (const Vec3 &s : around) {
-            double d = std::remainder(std::atan2(s.x - kAxisX, s.z - kAxisZ) - a, 2 * kPi);
-            if (std::fabs(d) < kPi / 32)
-                ray.emplace_back(axis_r(s), s.y), edge = std::min(edge, axis_r(s));
+        for (const Around &s : around) {
+            double d = std::fabs(s.a - a); // both within one turn
+            if (std::min(d, 2 * kPi - d) < kPi / 32)
+                ray.emplace_back(s.r, s.y), edge = std::min(edge, s.r);
         }
         double want = std::max(edge + past, r), y = -1e9;
         for (const auto &s : ray)

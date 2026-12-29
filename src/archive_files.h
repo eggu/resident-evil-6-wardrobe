@@ -35,6 +35,7 @@ class ArcWriter {
     ~ArcWriter();
     bool copy(File &in, size_t at, size_t n, std::vector<uint8_t> &out);
     bool write(const uint8_t *p, size_t n);
+    bool link(const std::string &file, size_t n); // keep_blob's, instead of its data
     bool finish();
 
   private:
@@ -45,6 +46,9 @@ class ArcWriter {
     uint64_t from = 0;
     size_t length = 0; // of the piece copy() left to link
 };
+// New packed data in a file of its own, which archives then link: `file` its path. False: archives take the data itself.
+bool keep_blob(const std::vector<uint8_t> &data, std::string &file);
+bool blob_there(const std::string &file, size_t n);
 // Whether a composed archive is there and the files it is read from are as they were.
 bool cache_ready(const std::wstring &path);
 std::vector<std::string> cache_needs(const std::wstring &path); // the cache's files of new data an archive is read from

@@ -318,36 +318,39 @@ static bool event_face(const std::string &path) { // data\event\face\plCC00\cs_p
     return low.find("\\event\\face\\") != std::string::npos && name.size() == 9 && name.compare(7, 2, "00") == 0;
 }
 // The worn body archive's player model as the game is served it (an outfit's, a mod's or the game's) and its material
-// file (none for a stub: texture-set costumes); false when it cannot be read.
-static bool served_body(const std::string &bodyFile, outfit::Model &body, outfit::Mrl &mrl, bool &haveMrl, std::string &identity) {
+// file (none for a stub: texture-set costumes); null when it cannot be read. The parts worker's alone, good until the next call.
+struct ServedBody {
+    std::string id;
+    outfit::Model body;
+    outfit::Mrl mrl;
+    bool haveMrl = false;
+};
+static const ServedBody *served_body(const std::string &bodyFile) {
     std::wstring variant, path = source_of(bodyFile, mod_redirects(), variant);
+    const std::string identity = path.empty() ? std::string() : file_identity(path);
+    static ServedBody last; // every head of a character is fitted to the same body in turn
+    if (!identity.empty() && identity == last.id)
+        return &last;
     File in(path.empty() ? INVALID_HANDLE_VALUE : open_unhooked(path, false));
     std::vector<ArcEntry> entries;
     uint64_t size;
     if (!in.ok() || !read_table(in, entries, size))
-        return false;
-    identity = file_identity(path);
-    static std::string lastId; // the parts worker's alone: every head of a character is fitted to the same body in turn
-    static outfit::Model lastBody;
-    static outfit::Mrl lastMrl;
-    static bool lastHaveMrl = false;
-    if (!identity.empty() && identity == lastId)
-        return body = lastBody, mrl = lastMrl, haveMrl = lastHaveMrl, true;
+        return nullptr;
+    last = ServedBody();
     std::string model = outfit::body_path(entries);
     std::vector<uint8_t> packed, data;
     bool haveBody = false;
-    haveMrl = false;
     for (const ArcEntry &e : entries)
         if (e.path == model && (e.type == kModelType || e.type == outfit::kMrlType) && in.read(e.offset, e.packed, packed) &&
             zlib_inflate(packed.data(), packed.size(), e.size, data)) {
             if (e.type == kModelType)
-                haveBody = body.parse(data);
+                haveBody = last.body.parse(data);
             else
-                haveMrl = mrl.parse(data);
+                last.haveMrl = last.mrl.parse(data);
         }
     if (haveBody)
-        lastId = identity, lastBody = body, lastMrl = mrl, lastHaveMrl = haveMrl;
-    return haveBody;
+        last.id = identity;
+    return haveBody ? &last : nullptr;
 }
 // The cache file of `file` made from `identity` ("<archive>.face.<hash>.arc").
 static std::wstring face_target(const std::string &file, const std::string &identity) {
@@ -414,7 +417,7 @@ static bool merge_head(const std::string &file, const std::wstring &modPath, con
     std::wstring target = face_target(file, "mod1|" + file_identity(path) + "|" + file_identity(modPath));
     if (cache_ready(target))
         touch(target);
-    else if (!write_cache(target, outfit::merge_archives(a, b), {&base, &over}, {&a, &b}, why))
+    else if (parts_making(key.substr(key.find('|') + 1)), !write_cache(target, outfit::merge_archives(a, b), {&base, &over}, {&a, &b}, why))
         return false;
     else
         log_line(("Mods: " + file + ": the cutscene head of " + utf8(modPath.substr(mods_folder().size() + 1))).c_str());
@@ -461,11 +464,8 @@ static bool tuck_face(const std::string &file, const std::string &bodyFile, cons
     auto fitted = [&](const ArcEntry &e) { return e.type == kModelType && (accessory ? event_face(e.path) : e.path == headPath); };
     if (accessory ? !has_event_face(entries) : stage_head(headPath) < 0)
         return why.clear(), false; // nothing to tuck
-    outfit::Model body;
-    outfit::Mrl mrl;
-    bool haveMrl = false;
-    std::string bodyId;
-    if (!served_body(bodyFile, body, mrl, haveMrl, bodyId))
+    const ServedBody *on = served_body(bodyFile);
+    if (!on)
         return why = bodyFile + " cannot be read", false;
     ArchiveName worn = parse_archive(bodyFile);
     int donor;
@@ -479,12 +479,13 @@ static bool tuck_face(const std::string &file, const std::string &bodyFile, cons
         below = mod.empty() && outfit_chest(worn.character, (uint8_t)worn.costume, donor, donorCostume) > 0 ? 0 : cut >= 0 ? cut : below; // the receiver's own neck is above a graft's cut: the face fits it
     }
     const bool man = worn.character >= 0 && worn.costume >= 0 && outfit_on_man(worn.character, (uint8_t)worn.costume);
-    std::string name = "face7|" + file_identity(path) + "|" + bodyId + "|" + std::to_string(below) + (man ? "|m1" : "");
+    std::string name = "face7|" + file_identity(path) + "|" + on->id + "|" + std::to_string(below) + (man ? "|m1" : "");
     std::wstring target = face_target(file, name);
     if (cache_ready(target)) {
         touch(target);
         return next[key] = target, inUse.insert(target), true;
     }
+    parts_making(bodyFile);
     std::vector<outfit::PlanEntry> plan;
     for (size_t k = 0; k < entries.size(); k++) {
         const ArcEntry &e = entries[k];
@@ -501,7 +502,7 @@ static bool tuck_face(const std::string &file, const std::string &bodyFile, cons
             skin.insert(m); // an event face is skin only, and a man's necklace goes under too
         if (skin.empty())
             return why = "the head in " + file + " has no skin material", false;
-        if (outfit::seat_head(data, skin, body, haveMrl ? &mrl : nullptr, below, man ? outfit::kMansNeck : outfit::Neck()) < 0)
+        if (outfit::seat_head(data, skin, on->body, on->haveMrl ? &on->mrl : nullptr, below, man ? outfit::kMansNeck : outfit::Neck()) < 0)
             return why = "the face in " + file + " left its model box", false;
         plan.push_back(outfit::PlanEntry{-1, 0, e, data});
     }
@@ -549,7 +550,7 @@ void figure_pass(std::set<std::wstring> &inUse) {
             std::wstring target = cache_folder() + L"\\" + wide(hex);
             if (cache_ready(target))
                 touch(target);
-            else if (!compose(p, target, why)) {
+            else if (parts_making(body_archive(fig.second[0][0], (uint8_t)fig.second[0][2])), !compose(p, target, why)) {
                 failed++, log_line(("Figures: " + name + ": " + why).c_str());
                 continue;
             }

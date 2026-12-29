@@ -9,7 +9,9 @@
 #include "archive_files.h"
 #include "resolve.h"
 #include "arc.h"
+#include "wet.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -35,6 +37,14 @@ static bool campaign_mode() {
 // The costume the stage table gave each character at the last stage copy (kGameDefault: none yet).
 static volatile uint8_t stageCostume[kCharacters] = {kGameDefault, kGameDefault, kGameDefault, kGameDefault,
                                                      kGameDefault, kGameDefault, kGameDefault, kGameDefault};
+bool carrying_deborah(int character) { // the stage first: it is only known once the addresses are
+    return character >= 0 && character < kCharacters && carries_deborah(character, stageCostume[character]) && campaign_mode();
+}
+// The costume whose models show clothes from elsewhere: the chosen one, or the one with Deborah dressed as it.
+static uint8_t dressed_costume(int character) {
+    const uint8_t stage = character >= 0 && character < kCharacters ? stageCostume[character] : kGameDefault;
+    return carrying_deborah(character) && clothes_of(character, stage, deborah_outfit(), chosen_costume(character)) != stage ? stage : story_choice(character);
+}
 bool unworn_in_campaign(int character, int costume) {
     return character >= 0 && character < kCharacters && stage_only(character, costume, stageCostume[character], story_choice(character)) &&
            campaign_mode();
@@ -80,6 +90,8 @@ static void THISCALL stage_costumes(BYTE *game) {
     BYTE *slots = campaign_mode() ? player_slots() : nullptr;
     if (!slots)
         return;
+    if (carries_deborah(1, stageCostume[1])) // over with that stage, also where the next one has no Helena among its players
+        stageCostume[1] = kGameDefault;
     for (int i = 0; i < 8; i++) {
         BYTE *slot = slots + i * kPlayerStride;
         if (slot[0] < kCharacters)
@@ -171,7 +183,14 @@ static void THISCALL preload_class(BYTE *self, int kind, int character, int cost
 // The state of wear (texture set n) for a costume, or -1; every user of it asks here (preload, materials).
 typedef int(THISCALL *VariantFn)(void *, int, int, int *, int *);
 static VariantFn originalCostumeVariant;
+static std::atomic<wet::Start> wetStart[kCharacters];
+wet::Start comes_in_wet(int character) { return character >= 0 && character < kCharacters && !figure_viewer_active() ? wetStart[character].load() : wet::kDry; }
 static int THISCALL costume_variant(void *mode, int character, int costume, int *set, int *mask) {
+    if (character >= 0 && character < kCharacters) { // asked for whatever costume is worn, at each stage's start; looked up for the stage's own
+        int own = 0;
+        const int given = campaign_mode() && stageCostume[character] != kGameDefault ? originalCostumeVariant(mode, character, stageCostume[character], &own, nullptr) : -1;
+        wetStart[character] = given < 0 ? wet::kDry : wet::start_of(character, own, given);
+    }
     int digit = 0, state = originalCostumeVariant(mode, character, costume, &digit, mask);
     if (state < 0)
         return state;
@@ -191,6 +210,8 @@ static void *THISCALL create_player(BYTE *players, int index) {
         snprintf(line, sizeof line, "Player created: slot %d char %d costume %#x campaign=%d %s", index, s[0], s[1], story,
                  player ? "ok" : "FAILED (class not found)");
         log_line(line);
+        if (player && s[0] < kCharacters)
+            costume_made(s[0], s[1]);
     }
     return player;
 }
@@ -222,7 +243,7 @@ static int chosen_costume_model(const BYTE *unit, const char **pathOut = nullptr
         !isdigit((unsigned char)path[17]))
         return -1;
     int character = (path[16] - '0') * 10 + (path[17] - '0'), number = atoi(path + 29);
-    const CostumeInfo *chosen = character >= 0 && character < kCharacters ? find_costume(character, story_choice(character)) : nullptr;
+    const CostumeInfo *chosen = character >= 0 && character < kCharacters ? find_costume(character, dressed_costume(character)) : nullptr;
     if (!chosen || (chosen->models[0] != number && chosen->models[1] != number && chosen->models[2] != number))
         return -1;
     if (pathOut)
@@ -241,7 +262,7 @@ static void give_variant_material(BYTE *unit, int character, const char *modelPa
     typedef void(THISCALL * SetMaterialFn)(BYTE *, void *);
     typedef void(THISCALL * ReleaseFn)(void *);
     int set = 0, mask = 0;
-    int variant = ((VariantFn)exe.costumeVariant)(*(void **)exe.mode, character, story_choice(character), &set, &mask);
+    int variant = ((VariantFn)exe.costumeVariant)(*(void **)exe.mode, character, dressed_costume(character), &set, &mask);
     int part = modelPath[32] - '0';
     char path[48];
     snprintf(path, sizeof path, "%s_%d", modelPath, variant);
@@ -353,7 +374,7 @@ void keep_costume_models() {
         if (!readable(dti + kDtiId, 4))
             continue;
         uint32_t id = *(const uint32_t *)(dti + kDtiId);
-        if (id >> 24 == 1 && (id >> 8 & 0xff) < kCharacters && story_choice(id >> 8 & 0xff) == (id & 0xff))
+        if (id >> 24 == 1 && (id >> 8 & 0xff) < kCharacters && dressed_costume(id >> 8 & 0xff) == (id & 0xff))
             keep_main_pass(p);
     }
 }
@@ -384,7 +405,7 @@ static void add_loaded_costumes(std::vector<std::pair<int, uint8_t>> &out) {
             }
         }
 }
-std::vector<std::pair<int, uint8_t>> shown_costumes() {
+static std::vector<std::pair<int, uint8_t>> played_costumes() {
     std::vector<std::pair<int, uint8_t>> out;
     BYTE *players = *(BYTE **)exe.playerManager;
     if (!readable(players + kPlayerList, 8 * 4))
@@ -404,6 +425,11 @@ std::vector<std::pair<int, uint8_t>> shown_costumes() {
             std::find(out.begin(), out.end(), std::make_pair((int)(id >> 8 & 0xff), (uint8_t)id)) == out.end())
             out.emplace_back(id >> 8 & 0xff, (uint8_t)id);
     }
+    return out;
+}
+bool players_in_play() { return !played_costumes().empty(); }
+std::vector<std::pair<int, uint8_t>> shown_costumes() {
+    std::vector<std::pair<int, uint8_t>> out = played_costumes();
     if (out.empty())
         add_loaded_costumes(out);
     return out;

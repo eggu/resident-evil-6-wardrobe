@@ -240,6 +240,40 @@ int main() {
     assert(set.size() == 3 && set[0].hideable && set[0].movable);
     std::vector<PartState> given = part_states_from(set, {{"hat set", "off 1,2,3 at=1,0,0,90 hide"}});
     assert(given[0].hidden && given[1].hidden && given[1].place.size == 90 && !given[2].hidden && given[2].place.none());
+    // Hidden=1: hidden until its row says otherwise, for a part that can be hidden; a reset hides it again
+    std::vector<PartDef> off = parts_parse("[roses]\nHidden=1\nHide=1\nDefault=1,2,3\nTexture=s\\rose_BM\n[cloth]\nHidden=1\nTexture=s\\cloth_BM\n[boots]\nHide=1\nHidden=0\nTexture=s\\boot_BM\n");
+    assert(off[0].away && !off[1].away && !off[2].away); // whichever line comes first
+    assert(part_states_from(off, {})[0].hidden && !part_states_from(off, {})[1].hidden && !part_default(off[1]).hidden);
+    assert(!part_states_from(off, {{"roses", "off 1,2,3"}})[0].hidden && !part_states_from(off, {{"roses", "on 9,9,9"}})[0].hidden);
+    top = outfit_parts(parts_parse("[shirts]\nTexture=h\\top_BM\n[roses]\nTexture=h\\own_BM\n"), off, "", {"s\\rose_bm", "s\\cloth_bm", "s\\boot_bm", "h\\own_bm"}); // worn by another, whose own clothes have a part of its name
+    assert(top[0].name == "roses" && top[0].textures.size() == 2 && part_states_from(top, {})[0].hidden);
+    // a group's: for its members that can be hidden
+    set = parts_shown(parts_parse("[hat set]\nHide=1\nHidden=1\n[hat]\nGroup=hat set\nHide=1\nTexture=s\\cap_BM c.z 1\n[hat trim]\nGroup=hat set\nTexture=s\\cap_BM c.z 2\n"));
+    given = part_states_from(set, {});
+    assert(given[0].hidden && given[1].hidden && !given[2].hidden && part_reset_row(set[1], {{"hat set", "on 1,2,3"}}) == part_state_format(false, set[1].color, 1, true));
+    off = parts_parse("[hair]\nHide=1\nHidden=1\nTexture=s\\hair_BM\n"); // the hair color a mod brings is no choice of the player's
+    assert(part_states_from(off, {}, "on 9,9,9")[0].hidden && part_states_from(off, {}, "on 9,9,9")[0].on && !part_states_from(off, {{"hair", "on 9,9,9"}}, "on 1,1,1")[0].hidden);
+    for (const char *order : {"[set]\nHidden=1\n[hat]\nGroup=set\nHide=1\nTexture=s\\cap_BM\n", "[hat]\nGroup=set\nHide=1\nTexture=s\\cap_BM\n[set]\nHidden=1\n"}) // one that hides nothing itself says nothing, before or after them
+        for (const PartDef &d : parts_parse(order))
+            assert(!d.away);
+    // the rows a mod brings (modinfo.ini Part.<name>=): the state with no row, a group's for its members; the player's rows win, and a reset gives them back
+    set = parts_shown(parts_parse("[hat set]\nHide=1\nMove=0,160,0\n[hat]\nGroup=hat set\nHide=1\nMove=0,160,0\nTexture=s\\cap_BM c.z 1\n[hat trim]\nGroup=hat set\nTexture=s\\cap_BM c.z 2\n[dress]\nDefault=1,2,3\nTexture=s\\d_BM\n"));
+    const std::vector<PartDef> plain = set;
+    start_parts(set, {{"hat set", "off 1,2,3 at=1,0,0,90 hide"}, {"Hat Trim", "on 9,9,9 50 hide"}, {"dress", "on 200,0,0"}, {"none", "on 1,1,1"}});
+    given = part_states_from(set, {});
+    assert(given[0].hidden && given[1].hidden && given[1].place.size == 90 && given[2].on && given[2].opacity == 0.5f && !given[2].hidden && given[2].place.none() && given[3].on);
+    for (size_t i = 0; i < set.size(); i++)
+        assert(!part_changed(set[i], given[i]) && !part_changed(plain[i], part_states_from(plain, {})[i]));
+    given = part_states_from(set, {{"dress", "off 200,0,0"}, {"hat set", "off 1,2,3"}});
+    assert(!given[3].on && part_changed(set[3], given[3]) && !given[1].hidden && !given[2].on); // his group's row, before the mod's for a member
+    assert(part_reset_row(set[1], {{"hat set", "off 1,2,3"}}) == "off 1,2,3 at=1,0,0,90 hide" && part_reset_row(set[3], {}).empty());
+    PartState recolored = part_default(plain[3]);
+    recolored.rgb[0] = 1;
+    assert(!part_changed(plain[3], recolored)); // a color that is off
+    recolored.on = true;
+    assert(part_changed(plain[3], recolored));
+    const auto tints = tint_rows({{"data\\A_BM", "1 1 1 1"}}, {{"data\\a_bm", "0 0 0 1"}, {"data\\b_BM", "1 0 0 1 paint"}});
+    assert(tints.size() == 2 && tints[0].second == "1 1 1 1" && tints[1].first == "data\\b_BM");
     // the kinds the panel shows together: the first word known decides, a name unknown is clothing
     assert(part_kind("dress") == kClothes && part_kind("jacket body") == kClothes && part_kind("bodysuit") == kClothes && part_kind("kurage") == kClothes && part_kind("cape") == kClothes);
     assert(part_kind("hat trim") == kHeadwear && part_kind("cap") == kHeadwear && part_kind("headband set") == kHeadwear && part_kind("hair pin set") == kHeadwear && part_kind("earrings") == kHeadwear);

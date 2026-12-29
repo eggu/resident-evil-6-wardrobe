@@ -3,6 +3,7 @@
 #pragma once
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -16,6 +17,11 @@ struct Bits {
     int count = 0;
     bool fail = false;
     void fill(int need) { // whole bytes until `need` bits are held, or the input ends
+        if (count < need && size - pos >= 4) { // `need` is 15 at most, so four more fit
+            uint32_t four;
+            memcpy(&four, in + pos, 4);
+            hold |= (uint64_t)four << count, pos += 4, count += 32;
+        }
         while (count < need && pos < size)
             hold |= (uint64_t)in[pos++] << count, count += 8;
     }
@@ -88,48 +94,50 @@ struct Huffman {
     }
 };
 // Appends to out[0, n) (out.size() is the room).
-inline bool codes(Bits &s, std::vector<uint8_t> &out, size_t &n, const Huffman &lit, const Huffman &dist) {
+inline bool codes(Bits &from, std::vector<uint8_t> &out, size_t &written, const Huffman &lit, const Huffman &dist) {
     static const short lbase[] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
     static const short lext[] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
     static const short dbase[] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
     static const short dext[] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
     uint8_t *o = out.data();
-    size_t limit = out.size();
+    size_t limit = out.size(), n = written;
+    Bits s = from; // of its own: a byte written to `o` could be any of `from`'s, and each would be read again
+    auto end = [&](bool okay) { return from = s, written = n, okay; };
     for (;;) {
         int sym = lit.decode(s);
         if (sym < 0 || s.fail)
-            return false;
+            return end(false);
         if (sym < 256) {
             if (n >= limit)
-                return false;
+                return end(false);
             o[n++] = (uint8_t)sym;
         } else if (sym == 256) {
-            return true;
+            return end(true);
         } else {
             if ((sym -= 257) >= 29)
-                return false;
+                return end(false);
             size_t len = (size_t)lbase[sym] + s.bits(lext[sym]);
             int d = dist.decode(s);
             if (d < 0 || d >= 30)
-                return false;
+                return end(false);
             size_t back = (size_t)dbase[d] + s.bits(dext[d]);
             if (s.fail || back > n)
-                return false;
-            size_t from = n - back, room = limit - n, copy = len < room ? len : room;
+                return end(false);
+            size_t source = n - back, room = limit - n, copy = len < room ? len : room;
             if (back == 1) // a run of one byte
-                memset(o + n, o[from], copy);
+                memset(o + n, o[source], copy);
             else if (back >= 8 && copy + 8 <= room) // eight bytes at a time, each read before it is written; the
                 for (size_t done = 0; done < copy; done += 8) // overrun past `copy` is written over later or cut off
-                    memcpy(o + n + done, o + from + done, 8);
+                    memcpy(o + n + done, o + source + done, 8);
             else // `back` bytes at a time: each piece is whole before the next one repeats it
                 for (size_t done = 0; done < copy;) {
                     size_t piece = copy - done < back ? copy - done : back;
-                    memcpy(o + n + done, o + from + done, piece);
+                    memcpy(o + n + done, o + source + done, piece);
                     done += piece;
                 }
             n += copy;
             if (len > room) // past the size (a prefix ends here, full)
-                return false;
+                return end(false);
         }
     }
 }
@@ -234,8 +242,9 @@ inline std::vector<uint8_t> zlib_stored(const uint8_t *data, size_t size) {
         at += n;
     } while (at < size);
     uint32_t s1 = 1, s2 = 0;
-    for (size_t i = 0; i < size; i++)
-        s1 = (s1 + data[i]) % 65521, s2 = (s2 + s1) % 65521;
+    for (size_t i = 0; i < size; s1 %= 65521, s2 %= 65521)
+        for (const size_t end = size - i < 5552 ? size : i + 5552; i < end; i++) // as many as 32 bits can add up
+            s1 += data[i], s2 += s1;
     uint32_t adler = s2 << 16 | s1;
     for (int shift = 24; shift >= 0; shift -= 8)
         out.push_back((uint8_t)(adler >> shift));
@@ -300,18 +309,22 @@ inline std::vector<uint8_t> arc_header(std::vector<ArcEntry> &entries) {
 struct ArcReplacement {
     std::vector<uint8_t> packed;
     size_t size = 0;
+    std::string file = {}; // or the packed data is this whole file, `length` bytes (linked.cpp keep_blob)
+    size_t length = 0;
 };
+typedef std::function<bool(const std::string &file, size_t length)> LinkFile;
 // Rewrites an archive with some entries' data replaced; every other entry's packed bytes are copied as they are, in
 // the same order. `read(offset, n, out)` gets bytes of the source archive, `write(p, n)` takes the new file in order:
-// neither file is held whole. A replaced size keeps the entry's flags. False when a callback fails or a path is too long.
+// neither file is held whole; `link` takes the data that is a file already. A replaced size keeps the entry's flags. False when a callback fails or a path is too long.
 template <typename Read, typename Write>
-inline bool arc_rebuild(std::vector<ArcEntry> entries, const std::map<size_t, ArcReplacement> &replaced, Read read, Write write) {
+inline bool arc_rebuild(std::vector<ArcEntry> entries, const std::map<size_t, ArcReplacement> &replaced, Read read, Write write,
+                        const LinkFile &link = nullptr) {
     std::vector<ArcEntry> source = entries;
     for (const auto &r : replaced) {
         if (r.first >= entries.size() || r.second.size > 0x1fffffff)
             return false;
         ArcEntry &e = entries[r.first];
-        e.packed = r.second.packed.size(), e.size = r.second.size, e.sizeField = (e.sizeField & 0xe0000000u) | (uint32_t)r.second.size;
+        e.packed = r.second.file.empty() ? r.second.packed.size() : r.second.length, e.size = r.second.size, e.sizeField = (e.sizeField & 0xe0000000u) | (uint32_t)r.second.size;
     }
     std::vector<uint8_t> head = arc_header(entries);
     if (head.empty() || !write(head.data(), head.size()))
@@ -320,7 +333,7 @@ inline bool arc_rebuild(std::vector<ArcEntry> entries, const std::map<size_t, Ar
     for (size_t i = 0; i < entries.size(); i++) {
         auto r = replaced.find(i);
         if (r != replaced.end()) {
-            if (!write(r->second.packed.data(), r->second.packed.size()))
+            if (!(r->second.file.empty() ? write(r->second.packed.data(), r->second.packed.size()) : link(r->second.file, r->second.length)))
                 return false;
         } else if (!read(source[i].offset, source[i].packed, buffer) || !write(buffer.data(), buffer.size()))
             return false;

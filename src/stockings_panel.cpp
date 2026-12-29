@@ -1,36 +1,31 @@
-// The Wardrobe tab's Stockings section, for a costume with stocking data (stockings.h), as RE5 Wardrobe's: on or off,
-// the fabric (plain or a library material) with its color, denier and gloss, a library pattern with its color, size,
-// angle, strength and depth, tights or a thigh-high with its band (plain or a library cut: its numbers and its parts' own
-// colors) and top; Random draws a look, Take off clears it. Only on the game's own costume (a mod's legs are its
-// own). Saved when the mouse is let go, and the worker composes again.
+// The Wardrobe tab's editor of a costume's stockings (stockings.h), for a costume with stocking data: worn or not, then
+// one group at a time: the shared presets; the fabric (plain or a library material) with its color, denier, stretch and
+// gloss; a library pattern with its color, size, angle, strength and depth; tights or a thigh-high with its band (plain
+// or a library cut: its numbers and its parts' own colors) and top; the body and gloves. Random draws a look. Only on the
+// game's own costume (a mod's legs are its own). Edits wait for Apply: one compose per change set, not per slider.
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include "imgui.h"
 #include "ui_flow.h"
 #include "ui_text.h"
 #include "wardrobe.h"
 
+int stockingKind; // the group shown (tests/preview sets it)
 struct UiStocking {
     StockingLook look;
     bool dirty = false;
 };
-bool stocking_presets_row(int character, uint8_t costume, StockingLook &look); // presets_panel.cpp: the shared stocking presets
+bool stocking_presets_draw(int character, uint8_t costume, StockingLook &look); // presets_panel.cpp: the shared stocking presets
 void end_stocking_shuffle(int character, uint8_t costume);
 static std::map<int, UiStocking> shownLooks; // render thread: costume -> the look as the panel edits it
 void stockings_panel_reload() { shownLooks.clear(); }
 
 static void row(const char *label) { // the label translated (ui_text.h tr); "  x": a sub-row of x
-    ImGui::TableNextRow();
-    ImGui::TableNextColumn();
-    ImGui::AlignTextToFramePadding();
-    bool sub = label[0] == ' ' && label[1] == ' ';
-    if (sub)
-        ImGui::TextUnformatted("  "), ImGui::SameLine(0, 0);
-    ImGui::TextUnformatted(tr(sub ? label + 2 : label));
-    ImGui::TableNextColumn();
-    ImGui::SetNextItemWidth(-FLT_MIN);
+    const bool sub = label[0] == ' ' && label[1] == ' ';
+    labeled_row(sub ? (std::string("  ") + tr(label + 2)).c_str() : tr(label));
 }
 // A list of library names with `none` first (the empty name); true when another was chosen.
 static bool library_combo(const char *id, const char *none, const std::vector<std::string> &names, std::string &chosen) {
@@ -43,6 +38,22 @@ static bool library_combo(const char *id, const char *none, const std::vector<st
                 chosen = n, changed = true;
         ImGui::EndCombo();
     }
+    return changed;
+}
+// The same as a list that stays open.
+static bool library_list(const char *id, const char *none, const std::vector<std::string> &names, std::string &chosen) {
+    bool changed = false;
+    if (!begin_list(id, std::max(widest(names), ImGui::CalcTextSize(none).x), (int)names.size() + 1))
+        return false;
+    ImGui::TableNextColumn();
+    if (list_entry(none, chosen.empty()) && !chosen.empty())
+        chosen.clear(), changed = true;
+    for (const std::string &n : names) {
+        ImGui::TableNextColumn();
+        if (list_entry(n.c_str(), n == chosen) && n != chosen)
+            chosen = n, changed = true;
+    }
+    end_list();
     return changed;
 }
 static float chance() { return rand() / (float)RAND_MAX; }
@@ -277,22 +288,19 @@ static bool motif_rows(StockingLook &l) {
     }
     return changed;
 }
-// The controls, grouped: the fabric, the pattern, the length and band, the body and gloves; true when something changed.
-static bool look_controls(UiStocking &s, const StockingData &data) {
-    StockingLook &l = s.look;
+// The groups of controls, one shown at a time; true when something changed.
+static bool fabric_controls(StockingLook &l) {
     bool changed = false;
-    row("Wear");
-    changed |= ImGui::Checkbox("##on", &l.on);
-    flow(120);
-    ImGui::SetNextItemWidth(-FLT_MIN);
-    changed |= ImGui::ColorEdit3("##color", l.rgb);
-    row("Fabric");
-    if (library_combo("##material", T("plain", "기본"), stocking_library(0), l.material)) {
+    if (library_list("material", T("plain", "기본"), stocking_library(0), l.material)) {
         float denier = stocking_library_denier(l.material); // a material starts at its own denier, stretch and gloss
         if (denier >= kDenierMin && denier <= kDenierMax)
             l.denier = denier;
         l.stretch = stocking_library_stretch(l.material), l.gloss = -1, changed = true;
     }
+    if (!begin_rows("fabric"))
+        return changed;
+    row("Color");
+    changed |= ImGui::ColorEdit3("##color", l.rgb);
     row("Denier");
     changed |= ImGui::SliderFloat("##denier", &l.denier, kDenierMin, kDenierMax, "%.0f", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
     if (ImGui::IsItemHovered())
@@ -312,10 +320,16 @@ static bool look_controls(UiStocking &s, const StockingData &data) {
         changed = true;
     }
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("%s", T("Shine: 0 is matte; each fabric starts at its own. Right-click Stockings to reset.", "윤기: 0은 무광. 직물마다 제 값에서 시작합니다. 스타킹을 오른쪽 클릭하면 초기화합니다."));
-    row("Pattern");
-    if (library_combo("##pattern", T("none", "없음"), stocking_library(1), l.pattern))
+        ImGui::SetTooltip("%s", T("Shine: 0 is matte; each fabric starts at its own.", "윤기: 0은 무광. 직물마다 제 값에서 시작합니다."));
+    ImGui::EndTable();
+    return changed;
+}
+static bool pattern_controls(StockingLook &l) {
+    bool changed = false;
+    if (library_list("pattern", T("none", "없음"), stocking_library(1), l.pattern))
         l.depth = stocking_library_depth(l.pattern), changed = true;
+    if (!begin_rows("pattern rows"))
+        return changed;
     if (!l.pattern.empty()) {
         changed |= motif_rows(l);
         row("Pattern size");
@@ -338,21 +352,31 @@ static bool look_controls(UiStocking &s, const StockingData &data) {
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("%s", T("How far the pattern stands out: its relief and shading. 0%: flat. Nets, lace and seams start at 100%, printed patterns at 50%.", "무늬가 도드라지는 정도(요철과 음영). 0%: 평면. 망사, 레이스, 봉제선은 100%, 단순 무늬는 50%에서 시작합니다."));
     }
+    ImGui::EndTable();
+    return changed;
+}
+static bool length_controls(StockingLook &l, const StockingData &data) {
+    bool changed = false;
+    if (!begin_rows("length"))
+        return false;
     row("Length");
-    int length = l.length == StockingLength::Thigh;
-    if (ImGui::Combo("##length", &length, T("Tights\0Thigh-high\0", "팬티스타킹\0니하이\0"))) {
+    const int length = choice_buttons("length", {T("Tights", "팬티스타킹"), T("Thigh-high", "니하이")}, l.length == StockingLength::Thigh);
+    if (length >= 0) {
         l.length = length ? StockingLength::Thigh : StockingLength::Tights;
         l.top = 0, l.cut.clear(), changed = true;
     }
     if (data.foot > 0) { // the legs' maps hold the feet: it may stop above the ankle
         row("Feet");
-        int footless = l.footless;
-        if (ImGui::Combo("##feet", &footless, T("Covered\0Footless\0", "덮음\0발 없음\0")))
+        const int footless = choice_buttons("feet", {T("Covered", "덮음"), T("Footless", "발 없음")}, l.footless);
+        if (footless >= 0)
             l.footless = footless != 0, changed = true;
     }
-    row("Band");
-    if (library_combo("##cut", l.length == StockingLength::Thigh ? T("plain", "기본") : T("none", "없음"), stocking_library(l.length == StockingLength::Thigh ? 2 : 3), l.cut))
+    ImGui::EndTable();
+    const bool thigh = l.length == StockingLength::Thigh;
+    if (library_list(thigh ? "thigh cuts" : "tights cuts", thigh ? T("plain band", "기본 밴드") : T("no band", "밴드 없음"), stocking_library(thigh ? 2 : 3), l.cut))
         l.cutValues.clear(), changed = true;
+    if (!begin_rows("band"))
+        return changed;
     if (l.length == StockingLength::Thigh || !l.cut.empty()) {
         row("Top");
         float top = stocking_top(l, data.hem), low = data.hem - 45;
@@ -384,72 +408,93 @@ static bool look_controls(UiStocking &s, const StockingData &data) {
     }
     if (l.pattern.empty() && !l.cut.empty())
         changed |= motif_rows(l); // no pattern: the color is the band's trim
-    if (data.body.ready())
-        changed |= body_controls(l);
+    ImGui::EndTable();
     return changed;
 }
 
+std::string stockings_shown(int character, uint8_t costume) {
+    const StockingLook look = stocking_look(character, costume);
+    if (!look.on)
+        return "";
+    if (!stocking_data(character, costume)) // an outfit's own (wardrobe_tab.cpp dress_legs)
+        return stockings_left_out() && stockings_fit(character, costume) ? T("not shown", "안 보임") : "";
+    if (!stockings_fit(character, costume))
+        return "";
+    if (stockings_shuffled(character, costume))
+        return T("shuffled", "섞기");
+    char denier[32];
+    snprintf(denier, sizeof denier, T("%.0f denier", "%.0f 데니어"), look.denier);
+    return !look.pattern.empty() ? look.pattern : !look.material.empty() ? look.material : denier;
+}
+static void apply_look(int character, uint8_t costume, const StockingLook &look) {
+    set_stocking_look(character, costume, look);
+    end_stocking_shuffle(character, costume); // stockings set by hand stay
+    save_settings();
+    parts_changed();
+}
+bool stockings_editable(int character, uint8_t costume) { return stocking_data(character, costume) && stockings_fit(character, costume); }
+void stockings_reset(int character, uint8_t costume) { // on the editor: waits for Apply, as every change there
+    StockingLook look;
+    look.stretch = kStretchNew;
+    shownLooks[character << 8 | costume] = {look, true};
+}
 void stockings_draw(int character, uint8_t costume, bool fit) {
     const StockingData *data = stocking_data(character, costume);
+    if (!fit)
+        return ImGui::TextWrapped("%s", T("Not with this costume mod: its legs are its own.", "이 의상 모드에는 입힐 수 없습니다. 다리가 모드의 것입니다."));
     if (!data) {
-        if (fit && stockings_left_out() && stocking_look(character, costume).on) { // an outfit's own (panel.cpp dress_legs): why its legs are bare
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            ImGui::TextUnformatted(T("Stockings", "스타킹"));
-            ImGui::TableNextColumn();
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.75f, 0.3f, 1));
-            ImGui::TextWrapped("%s", T("Not shown: this look has stockings, which the NoStockings file leaves out. Install the main RE6 Wardrobe file to see them.",
-                                       "보이지 않음: 이 모습에는 스타킹이 있지만 NoStockings 파일에는 스타킹이 빠져 있습니다. RE6 Wardrobe 본 파일을 설치하면 보입니다."));
-            ImGui::PopStyleColor();
-        }
+        if (!stockings_left_out())
+            return ImGui::TextWrapped("%s", T("Not for this costume.", "이 의상에는 스타킹을 입힐 수 없습니다."));
+        if (!stocking_look(character, costume).on)
+            return ImGui::TextWrapped("%s", T("The NoStockings file is installed. Install the main RE6 Wardrobe file for stockings.", "NoStockings 파일이 설치되어 있습니다. 스타킹을 쓰려면 RE6 Wardrobe 본 파일을 설치하세요."));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.75f, 0.3f, 1));
+        ImGui::TextWrapped("%s", T("Not shown: this look has stockings, which the NoStockings file leaves out. Install the main RE6 Wardrobe file to see them.",
+                                   "보이지 않음: 이 모습에는 스타킹이 있지만 NoStockings 파일에는 스타킹이 빠져 있습니다. RE6 Wardrobe 본 파일을 설치하면 보입니다."));
+        ImGui::PopStyleColor();
         return;
     }
-    int id = character << 8 | costume;
+    const int id = character << 8 | costume;
     auto it = shownLooks.find(id);
     if (it == shownLooks.end())
         it = shownLooks.emplace(id, UiStocking{stocking_look(character, costume), false}).first;
     UiStocking &s = it->second;
-    ImGui::PushID("stockings");
-    ImGui::TableNextRow();
-    ImGui::TableNextColumn();
-    bool open = open_section(s.look.on && fit ? T("Stockings (on)###stockings", "스타킹 (입음)###stockings") : T("Stockings###stockings", "스타킹###stockings"));
-    bool reset = false;
-    if (ImGui::BeginPopupContextItem("reset")) {
-        reset = ImGui::MenuItem(T("Reset", "초기화"));
-        ImGui::EndPopup();
+    s.dirty |= ImGui::Checkbox(T("Wear###on", "입기###on"), &s.look.on);
+    flow(button_width(T("Random", "무작위")));
+    if (ImGui::Button(T("Random###random", "무작위###random")))
+        randomize(s.look), s.look.on = true, s.dirty = true;
+    const char *applyText = T("Apply###apply", "적용###apply"), *undo = T("Undo###undo", "되돌리기###undo");
+    flow(button_width(applyText));
+    ImGui::BeginDisabled(!s.dirty);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+    bool apply = ImGui::Button(applyText);
+    ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("%s", T("Makes the stockings with these settings.", "이 설정으로 스타킹을 만듭니다."));
+    flow(button_width(undo));
+    if (ImGui::Button(undo))
+        s.look = stocking_look(character, costume), s.dirty = false;
+    ImGui::EndDisabled();
+    std::vector<std::string> kinds{T("Presets", "프리셋"), T("Fabric", "직물"), T("Pattern", "무늬"), T("Length, band", "길이·밴드")};
+    if (data->body.ready())
+        kinds.push_back(T("Body, gloves", "몸·장갑"));
+    const int kind = std::min(stockingKind, (int)kinds.size() - 1), clicked = choice_buttons("kind", kinds, kind);
+    if (clicked >= 0)
+        stockingKind = clicked, opened();
+    bool changed = false;
+    if (kind == 0)
+        apply |= stocking_presets_draw(character, costume, s.look); // a preset chosen is made at once
+    else if (kind == 1)
+        changed = fabric_controls(s.look);
+    else if (kind == 2)
+        changed = pattern_controls(s.look);
+    else if (kind == 3)
+        changed = length_controls(s.look, *data);
+    else if (begin_rows("body")) {
+        changed = body_controls(s.look);
+        ImGui::EndTable();
     }
-    ImGui::TableNextColumn();
-    bool apply = false;
-    if (!fit)
-        ImGui::TextDisabled("%s", T("Not with this costume mod.", "이 의상 모드에는 입힐 수 없습니다."));
-    else if (s.dirty) { // edits wait for Apply: one compose per change set, not per slider
-        apply = ImGui::SmallButton(T("Apply###apply", "적용###apply"));
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", T("Makes the stockings with these settings.", "이 설정으로 스타킹을 만듭니다."));
-        ImGui::SameLine();
-        if (ImGui::SmallButton(T("Undo###undo", "되돌리기###undo")))
-            s.look = stocking_look(character, costume), s.dirty = false;
-    }
-    if (reset)
-        s.look = StockingLook(), s.look.stretch = kStretchNew, s.dirty = true;
-    if (open) {
-        if (fit) {
-            if (ImGui::SmallButton(T("Random###random", "무작위###random")))
-                randomize(s.look), s.look.on = true, s.dirty = true;
-            ImGui::SameLine();
-            if (ImGui::SmallButton(T("Take off###off", "벗기###off")))
-                s.look.on = false, s.dirty = true;
-            apply |= stocking_presets_row(character, costume, s.look); // a preset chosen is made at once
-            s.dirty |= look_controls(s, *data);
-        }
-        ImGui::TreePop();
-    }
-    if (apply) {
-        s.dirty = false;
-        set_stocking_look(character, costume, s.look);
-        end_stocking_shuffle(character, costume); // stockings set by hand stay
-        save_settings();
-        parts_changed();
-    }
-    ImGui::PopID();
+    if (changed)
+        s.look.on = s.dirty = true;
+    if (apply)
+        s.dirty = false, apply_look(character, costume, s.look);
 }

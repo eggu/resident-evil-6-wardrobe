@@ -138,6 +138,22 @@ static bool put_file(const std::wstring &path, const uint8_t *p, size_t n) {
         return true;
     return DeleteFileW(tmp.c_str()), false;
 }
+bool blob_there(const std::string &file, size_t n) {
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    return GetFileAttributesExW(from_utf8(file).c_str(), GetFileExInfoStandard, &d) && !d.nFileSizeHigh && d.nFileSizeLow == n;
+}
+static bool put_blob(const uint8_t *p, size_t n, std::string &file) {
+    const std::wstring path = cache_folder() + L"\\" + wide(arclink::blob_name(p, n));
+    file = utf8(path);
+    static std::mutex putting; // figure_pass has a thread of its own, and the same data has the same name
+    std::lock_guard<std::mutex> hold(putting);
+    return blob_there(file, n) || put_file(path, p, n);
+}
+bool keep_blob(const std::vector<uint8_t> &data, std::string &file) {
+    if (linking && data.size() >= arclink::kBlob && put_blob(data.data(), data.size(), file))
+        return true;
+    return file.clear(), false;
+}
 ArcWriter::ArcWriter(const std::wstring &path) : target(path), list(new arclink::Index) {
     if (!linking)
         whole.reset(new File(open_unhooked(target + L".tmp", true)));
@@ -159,13 +175,10 @@ bool ArcWriter::write(const uint8_t *p, size_t n) {
         return list->add_link(source, from, length), length = 0, true;
     if (n < arclink::kBlob)
         return list->add_own(p, n), true;
-    const std::wstring path = cache_folder() + L"\\" + wide(arclink::blob_name(p, n));
-    WIN32_FILE_ATTRIBUTE_DATA d;
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &d) || d.nFileSizeHigh || d.nFileSizeLow != n)
-        if (!put_file(path, p, n))
-            return false;
-    return list->add_link(arclink::Source{utf8(path), n, 0}, 0, n), true;
+    std::string file;
+    return put_blob(p, n, file) && link(file, n);
 }
+bool ArcWriter::link(const std::string &file, size_t n) { return list->add_link(arclink::Source{file, n, 0}, 0, n), !whole; }
 bool ArcWriter::finish() {
     if (!whole) {
         const std::vector<uint8_t> bytes = list->bytes();

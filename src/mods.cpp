@@ -6,6 +6,7 @@
 #include "shader_pack.h"
 #include "shader_merge.h"
 #include "archive_files.h"
+#include "tints.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -17,9 +18,10 @@ static CRITICAL_SECTION modLock; // variants, redirects, loads
 static std::vector<Variant> variants;
 static std::map<std::string, std::wstring> redirects;
 static std::deque<std::string> loads;
-static std::map<std::string, unsigned> opens; // modLock: how often the game opened each costume archive
+static CostumeLoads costumeLoads;              // modLock: how often each costume came on (character << 8 | costume)
 static std::map<int, std::string> draws;      // modLock: the mod drawn per shuffled costume
 static std::map<std::string, std::wstring> loadedFrom; // modLock: costume archive -> the file it was last served from (empty: the game's)
+static std::map<int, std::string> loadedMod;   // modLock: costume -> the mod it wore when its body was last opened
 static std::atomic<DWORD> lastOpen{0};        // tick of the last costume archive opened
 
 std::string utf8(const std::wstring &w) {
@@ -41,7 +43,34 @@ static std::string read_small(const std::wstring &path) {
         return {};
     return std::string(b.begin(), b.end());
 }
-static void scan_folder(const std::wstring &folder, const std::wstring &relative, std::vector<Variant> &out, int depth, std::string option = {}) {
+static void read_modinfo(const std::wstring &file, Variant &v, std::string &option, ModAbout &about) {
+    const std::string text = read_small(file), named = modinfo_name(text);
+    option = named.empty() ? option : named;
+    about = {modinfo_value(text, "author"), modinfo_version(modinfo_value(text, "version")), modinfo_value(text, "description")};
+    v.wears = modinfo_value(text, "wears");
+    v.stockings = lower(modinfo_value(text, "stockings")) == "yes";
+    v.look = modinfo_value(text, "stocking");
+    v.body = lower(modinfo_value(text, "body"));
+    v.tuckHair = lower(modinfo_value(text, "tuckhair")) == "yes";
+    v.figure = modinfo_value(text, "figure");
+    v.hair = modinfo_value(text, "hair");
+    bool on;
+    float rgb[3], color[3], brightness;
+    if (!v.hair.empty() && !part_state_parse(("on " + v.hair).c_str(), on, rgb))
+        log_line(("Hair= is not a color like 27,28,34 in " + utf8(file)).c_str()), v.hair.clear();
+    const std::string wet = modinfo_value(text, "wetness");
+    v.wet = percent_value(wet);
+    if (v.wet < 0 && !wet.empty())
+        log_line(("Wetness= is not a number from 0 to 100 in " + utf8(file)).c_str());
+    for (const auto &r : modinfo_rows(text)) {
+        const bool part = lower(r.first.substr(0, 5)) == "part.", tint = lower(r.first.substr(0, 5)) == "tint.";
+        if ((part && part_state_parse(r.second.c_str(), on, rgb)) || (tint && tint_controls_parse(r.second, color, brightness, rgb)))
+            (part ? v.parts : v.tints).emplace_back(r.first.substr(5), r.second);
+        else if (part || tint)
+            log_line((r.first + "= is not as a preset has it in " + utf8(file)).c_str());
+    }
+}
+static void scan_folder(const std::wstring &folder, const std::wstring &relative, std::vector<Variant> &out, int depth, std::string option = {}, ModAbout about = {}) {
     if (depth > 8)
         return;
     WIN32_FIND_DATAW f;
@@ -58,26 +87,13 @@ static void scan_folder(const std::wstring &folder, const std::wstring &relative
             subfolders.push_back(name);
         else if (parse_archive(utf8(name)).character >= 0)
             v.files[lower(utf8(name))] = folder + L"\\" + name;
-        else if (lower(utf8(name)) == "modinfo.ini") {
-            std::string named = modinfo_name(read_small(folder + L"\\" + name));
-            option = named.empty() ? option : named;
-            v.wears = modinfo_value(read_small(folder + L"\\" + name), "wears");
-            v.stockings = lower(modinfo_value(read_small(folder + L"\\" + name), "stockings")) == "yes";
-            v.look = modinfo_value(read_small(folder + L"\\" + name), "stocking");
-            v.body = lower(modinfo_value(read_small(folder + L"\\" + name), "body"));
-            v.tuckHair = lower(modinfo_value(read_small(folder + L"\\" + name), "tuckhair")) == "yes";
-            v.figure = modinfo_value(read_small(folder + L"\\" + name), "figure");
-            v.hair = modinfo_value(read_small(folder + L"\\" + name), "hair");
-            bool on;
-            float rgb[3];
-            if (!v.hair.empty() && !part_state_parse(("on " + v.hair).c_str(), on, rgb))
-                log_line(("Hair= is not a color like 27,28,34 in " + utf8(folder + L"\\" + name)).c_str()), v.hair.clear();
-        }
+        else if (lower(utf8(name)) == "modinfo.ini")
+            read_modinfo(folder + L"\\" + name, v, option, about);
     } while (FindNextFileW(h, &f));
     FindClose(h);
     if (!v.files.empty()) {
         std::string folderName = v.name;
-        v.folder = folderName, v.name = option.empty() ? folderName : option;
+        v.folder = folderName, v.name = option.empty() ? folderName : option, v.about = about;
         for (const Variant &o : out)
             if (o.name == v.name) {
                 v.name += " (" + folderName + ")";
@@ -87,7 +103,7 @@ static void scan_folder(const std::wstring &folder, const std::wstring &relative
     }
     for (const std::wstring &s : subfolders) {
         std::vector<Variant> sub;
-        scan_folder(folder + L"\\" + s, relative.empty() ? s : relative + L"\\" + s, sub, depth + 1, option);
+        scan_folder(folder + L"\\" + s, relative.empty() ? s : relative + L"\\" + s, sub, depth + 1, option, about);
         size_t dressed = costumes_dressed(sub);
         if (depth == 0 && dressed > kModWideCostumes) {
             log_line(("Mods: " + utf8(s) + " left out: a game-wide pack (" + std::to_string(dressed) + " costumes); install it as its readme says").c_str());
@@ -146,13 +162,23 @@ bool archive_changed(const std::string &file) {
         return was.compare(0, cache_folder().size(), cache_folder()) == 0;
     return was != (composed.empty() ? now : composed);
 }
-unsigned archive_opens(const std::string &file) {
+// Helena's costume with Deborah counts for the one it shows too, whose shuffle it wears.
+static void costume_came(int character, uint8_t costume, void (CostumeLoads::*how)(int)) {
+    const uint8_t shown = shown_costume(character, costume); // takes modLock itself
     EnterCriticalSection(&modLock);
-    auto it = opens.find(file);
-    unsigned n = it == opens.end() ? 0 : it->second;
+    (costumeLoads.*how)(character << 8 | costume);
+    if (shown != costume)
+        (costumeLoads.*how)(character << 8 | shown);
+    LeaveCriticalSection(&modLock);
+}
+void costume_made(int character, uint8_t costume) { costume_came(character, costume, &CostumeLoads::made); }
+unsigned costume_loads(int character, uint8_t costume) {
+    EnterCriticalSection(&modLock);
+    const unsigned n = costumeLoads.of(character << 8 | costume);
     LeaveCriticalSection(&modLock);
     return n;
 }
+bool archives_quiet(unsigned ms) { return GetTickCount() - lastOpen > ms; }
 // The selected variants' files, with a composed outfit (outfit.cpp) in place of the body archive it replaces.
 std::map<std::string, std::wstring> mod_redirects() {
     EnterCriticalSection(&modLock);
@@ -166,6 +192,7 @@ std::map<std::string, std::wstring> mod_redirects() {
 }
 static std::wstring shaders_folder();
 static void scan_shaders();
+static std::atomic<bool> poolChanged{true}; // the mods or the shuffles' ticks: what is drawn may be gone from its shuffle
 void scan_mods() {
     CreateDirectoryW((game_folder() + L"Wardrobe").c_str(), nullptr);
     CreateDirectoryW(mods_folder().c_str(), nullptr);
@@ -184,6 +211,7 @@ void scan_mods() {
     variants.swap(found);
     size_t n = variants.size();
     LeaveCriticalSection(&modLock);
+    poolChanged = true;
     char line[64];
     snprintf(line, sizeof line, "%u mod variants found", (unsigned)n);
     log_line(line);
@@ -199,25 +227,39 @@ std::string look_tag(int character, uint8_t costume) {
     std::string mod; // a mod worn as an outfit: only one with parts of its own, the others keep the costume's sections
     return outfit_choice(character, costume, donor, donorCostume, &mod) && !mod.empty() && mod_brings_parts(character, costume) ? " @ " + mod : std::string();
 }
-// Whether a mod (or "original") is drawn by the costume's shuffle: [Shuffle off] "Helena.Usa|<mod>=1" leaves it out.
+// The entries the costume's shuffle does not draw: [Shuffle off] "Helena.Usa|<mod>=1" leaves one out.
 static std::string shuffle_key(int c, uint8_t id, const std::string &name) {
     const CostumeInfo *info = find_costume(c, id);
     return std::string(kCharacterInfo[c].key) + "." + (info ? info->suffix : "") + "|" + name;
 }
-bool in_shuffle(int c, uint8_t id, const std::string &name) { return ini_get("Shuffle off", shuffle_key(c, id, name)).empty(); }
-void set_in_shuffle(int c, uint8_t id, const std::string &name, bool on) {
-    std::string one = "1";
-    ini_put("Shuffle off", shuffle_key(c, id, name), on ? nullptr : &one);
-    save_settings();
+std::set<std::string> shuffle_left_out(int c, uint8_t id) {
+    const std::string mine = shuffle_key(c, id, "");
+    std::set<std::string> out;
+    for (const auto &r : ini_rows("Shuffle off"))
+        if (r.first.compare(0, mine.size(), mine) == 0 && !r.second.empty())
+            out.insert(r.first.substr(mine.size()));
+    return out;
 }
-// What the costume's shuffle draws from: "original" and every mod for the costume, less those left out.
-std::vector<std::string> shuffle_pool(int c, uint8_t id, const std::vector<Variant> &all) {
-    std::vector<std::string> out;
-    if (in_shuffle(c, id, kModOriginal))
-        out.push_back(kModOriginal);
-    for (const Variant &v : all)
-        if (variant_covers(v, c, id) && in_shuffle(c, id, v.name))
+void set_in_shuffle(int c, uint8_t id, const std::vector<std::string> &entries, bool on) {
+    const std::string one = "1";
+    for (const std::string &e : entries)
+        ini_put("Shuffle off", shuffle_key(c, id, e), on ? nullptr : &one);
+    save_settings();
+    poolChanged = true;
+}
+// What the costume's shuffle draws from: "original", the mods for the costume, and what it can wear as an outfit (other
+// costumes' mods, the game's costumes), less those left out.
+static std::vector<std::string> shuffle_pool(int c, uint8_t id) {
+    std::vector<std::string> out{kModOriginal};
+    for (const Variant &v : mod_variants())
+        if (variant_covers(v, c, id))
             out.push_back(v.name);
+    for (const ModDonor &d : outfit_mod_donors(c, id))
+        out.push_back(kShuffleOutfit + outfit_value(d.character, d.costume, d.mod));
+    for (const auto &d : outfit_donors(c, id))
+        out.push_back(kShuffleOutfit + outfit_value(d.first, d.second, ""));
+    const std::set<std::string> left = shuffle_left_out(c, id);
+    out.erase(std::remove_if(out.begin(), out.end(), [&](const std::string &e) { return left.count(e) > 0; }), out.end());
     return out;
 }
 std::map<int, std::string> mod_draws() {
@@ -226,48 +268,83 @@ std::map<int, std::string> mod_draws() {
     LeaveCriticalSection(&modLock);
     return out;
 }
-// "(shuffle)": a costume set to it wears a mod drawn now, and after every load of it (its body archive opened again)
-// another one, drawn once no costume archive was opened for a few seconds so that one load never mixes two mods.
-// The draw shows at the next load, with its recolors made in between.
+// The mod whose clothes a costume wears now: the one chosen, but while its mod or its preset is shuffled that is the next load's.
+std::string shown_mod(int character, uint8_t costume) {
+    const std::map<int, std::string> choices = mod_choices();
+    auto it = choices.find(character << 8 | costume);
+    if ((it != choices.end() && it->second == kModShuffle) || preset_shuffled(character, costume)) {
+        EnterCriticalSection(&modLock);
+        auto was = loadedMod.find(character << 8 | costume);
+        const bool known = was != loadedMod.end();
+        const std::string mod = known ? was->second : std::string();
+        LeaveCriticalSection(&modLock);
+        if (known)
+            return mod;
+    }
+    return seen_mod(character, costume);
+}
+// "(shuffle)": a costume set to it wears what is drawn now, and after every load of it (CostumeLoads) another one, drawn once no costume archive was opened for a few seconds so that one load never mixes two mods.
+// The draw shows at the next load, with its outfit and recolors made in between. An open figure is not loaded again for
+// it: that load would draw again.
 void mods_frame() {
     static unsigned frame;
-    static std::map<int, unsigned> seen; // costume -> body archive opens at the last draw
+    static std::map<int, unsigned> seen; // costume -> its loads at the last draw
     if (++frame % 15)
         return;
     if (frame == 15)
         srand(GetTickCount()); // rand() is per thread here: seeded on the render thread that draws
     const std::map<int, std::string> choices = mod_choices();
+    std::map<int, std::string> drawnNow;
+    EnterCriticalSection(&modLock);
+    for (const auto &d : draws) // a shuffle ended: it draws anew when it is chosen again
+        if (auto is = choices.find(d.first); is != choices.end() && is->second == kModShuffle)
+            drawnNow.insert(d);
+    draws = drawnNow;
+    LeaveCriticalSection(&modLock);
     if (std::none_of(choices.begin(), choices.end(), [](const auto &row) { return row.second == kModShuffle; }))
         return;
-    bool quiet = GetTickCount() - lastOpen > 3000, changed = false;
-    std::vector<Variant> all = mod_variants();
-    std::map<int, std::string> drawnNow = mod_draws();
+    const bool quiet = archives_quiet(3000), pool = poolChanged.exchange(false);
+    bool changed = false;
     for (const auto &row : choices) {
         if (row.second != kModShuffle)
             continue;
         int c = row.first >> 8;
         uint8_t id = row.first & 0xff;
-        unsigned now = archive_opens(costume_archives(c, id)[0].file);
-        std::string drawn = drawnNow[row.first];
-        std::vector<std::string> list = shuffle_pool(c, id, all);
+        const unsigned now = costume_loads(c, id);
+        const std::string key = outfit_format(c, id), outfit = ini_get("Outfit", key); // also the last game's draw
+        const std::string drawn = outfit.empty() ? drawnNow[row.first] : kShuffleOutfit + outfit;
+        const bool due = drawn.empty() || (quiet && seen[row.first] != now);
+        if (!due && !pool)
+            continue;
+        std::vector<std::string> list = shuffle_pool(c, id);
         auto at = std::find(list.begin(), list.end(), drawn);
-        bool gone = !drawn.empty() && at == list.end(); // left the folder (Rescan) or the shuffle: draw again at once
-        if (!gone && at != list.end())
-            list.erase(at);
-        if (!drawn.empty() && !gone && (!quiet || seen[row.first] == now))
-            continue;
-        seen[row.first] = now;
-        if (list.empty()) // one left: it stays
-            continue;
-        std::string next = list[(unsigned)rand() % list.size()];
-        EnterCriticalSection(&modLock);
-        draws[row.first] = next;
-        LeaveCriticalSection(&modLock);
-        log_line(("Shuffle: " + std::string(kCharacterInfo[c].key) + " " + costume_label(c, id) + " <- " + next).c_str());
-        changed = true;
+        if (at == list.end() || due) { // not there: left the folder (Rescan) or the shuffle, another is drawn at once
+            if (at != list.end())
+                list.erase(at);
+            seen[row.first] = now;
+            if (list.empty()) // one left: it stays
+                continue;
+            const std::string next = list[(unsigned)rand() % list.size()], worn = shuffle_outfit(next) ? next.substr(strlen(kShuffleOutfit)) : "";
+            dress_legs(c, id, worn.empty() ? next : outfit_mod_of(worn));
+            ini_put("Outfit", key, worn.empty() ? nullptr : &worn);
+            EnterCriticalSection(&modLock);
+            draws[row.first] = worn.empty() ? next : kModOriginal;
+            LeaveCriticalSection(&modLock);
+            log_line(("Shuffle: " + std::string(kCharacterInfo[c].key) + " " + costume_label(c, id) + " <- " + (worn.empty() ? next : worn)).c_str());
+            changed = true;
+        }
     }
-    if (changed)
+    if (changed) {
+        save_settings();
         rebuild_redirects();
+    }
+}
+Variant mod_variant(const std::string &name) {
+    EnterCriticalSection(&modLock);
+    auto it = std::find_if(variants.begin(), variants.end(), [&](const Variant &v) { return v.name == name; });
+    Variant out = it == variants.end() ? Variant() : *it;
+    LeaveCriticalSection(&modLock);
+    return out;
 }
 std::vector<Variant> mod_variants() {
     EnterCriticalSection(&modLock);
@@ -367,12 +444,44 @@ static std::wstring filled_package(const std::string &file) {
     DeleteFileW(tmp.c_str());
     return log_line(("Shader package " + file + ": the game's own (the cache file could not be written)").c_str()), std::wstring();
 }
+// Helena's chosen outfit with Deborah on her back takes seconds to make: only where Deborah comes, from two stages before
+// hers (2-4, deborah_stage) until another stage or a figure opens, or something is chosen in the menus (deborah_left). A
+// stage's package opens before its costumes.
+static std::atomic<bool> deborahNear{false}, deborahLate{false};
+bool deborah_near() { return deborahNear; }
+void deborah_left() { // a stage being loaded has no players yet either: its costumes were just opened
+    if (deborahNear && !players_in_play() && archives_quiet(10000))
+        deborahNear = false;
+}
+static void deborah_comes() {
+    if (!deborahNear.exchange(true) && shown_costume(1, 0x02) != 0x02)
+        parts_ask();
+}
+static void stage_opening(const std::string &package) {
+    const int has = deborah_stage(package);
+    if (has > 0)
+        deborah_comes();
+    else if (!has)
+        deborahNear = false;
+}
+// A game continued right at 2-6, or an outfit chosen a moment before: the game's loader waits for it. False: not in time, all
+// of this load's costume with Deborah is the game's (the outfit's hands, or their materials in the sets it borrows, do not go with that body).
+static bool deborah_ready(const std::string &file) {
+    const ArchiveName a = archive_owner(file);
+    const bool hers = a.costume >= 0 && carries_deborah(a.character, (uint8_t)a.costume);
+    if (hers && file == body_archive(a.character, (uint8_t)a.costume)) {
+        deborah_comes();
+        deborahLate = shown_costume(a.character, (uint8_t)a.costume) != a.costume && !parts_wait(20000);
+    }
+    return !deborahLate || !(hers || (carrying_deborah(1) && borrows_hands(1, 0x02, file)));
+}
 static std::wstring shader_package_for(const std::string &path) {
     std::string low = lower(path);
     size_t at = low.find("\\sa\\dx9\\");
     if (at == std::string::npos || low.find("wardrobe") != std::string::npos)
         return {};
     std::string file = low.substr(at + 8);
+    stage_opening(file);
     EnterCriticalSection(&modLock);
     auto hit = shaderPackages.find(file);
     std::wstring target = hit == shaderPackages.end() ? std::wstring() : hit->second;
@@ -399,6 +508,7 @@ static std::wstring figure_for(const std::string &path) {
     if (low.find("nativepc") == std::string::npos || file.size() != 9 || file.compare(0, 3, "fig") || !isdigit((unsigned char)file[3]) ||
         !isdigit((unsigned char)file[4]) || file.compare(5, 4, ".arc"))
         return {};
+    deborahNear = false;
     std::wstring target = figure_serve(file);
     if (!target.empty())
         log_line(("Figure " + file + " <- " + utf8(target.substr(cache_folder().size() + 1))).c_str());
@@ -458,6 +568,7 @@ static std::wstring redirect_for(const std::string &path) {
             log_line(("Open " + file + " (game: a menu's)").c_str());
         return {};
     }
+    const bool ready = deborah_ready(file); // may wait: no lock held
     EnterCriticalSection(&modLock);
     auto hit = redirects.find(file);
     std::wstring variant = hit == redirects.end() ? std::wstring() : hit->second;
@@ -475,7 +586,7 @@ static std::wstring redirect_for(const std::string &path) {
             variant.clear();
     }
     LeaveCriticalSection(&modLock);
-    std::wstring outfit = unworn ? std::wstring() : outfit_serve(file, modFile);
+    std::wstring outfit = unworn || !ready ? std::wstring() : outfit_serve(file, modFile);
     note_head_open(file, !outfit.empty());
     if (outfit.empty())
         outfit = figure_face_serve(file);
@@ -492,13 +603,20 @@ static std::wstring redirect_for(const std::string &path) {
                         (!target.empty() ? " (recolored)" : variant.empty() ? " (game)" : "");
     target = target.empty() ? variant : target;
     lastOpen = GetTickCount();
+    const bool body = a.costume >= 0 && file == body_archive(a.character, (uint8_t)a.costume);
+    const std::string mod = body ? seen_mod(a.character, (uint8_t)a.costume) : std::string();
+    if (body)
+        costume_came(a.character, (uint8_t)a.costume, &CostumeLoads::open);
     EnterCriticalSection(&modLock);
-    opens[file]++;
+    if (body)
+        loadedMod[a.character << 8 | a.costume] = mod;
     loadedFrom[file] = variant;
     loads.push_front(entry);
     if (loads.size() > 12)
         loads.pop_back();
     LeaveCriticalSection(&modLock);
+    if (body)
+        wet_changed(); // after loadedMod, which it is read from
     if (developer_mode())
         log_line(("Open " + entry).c_str());
     return target;

@@ -26,7 +26,7 @@ def host_test(test):
 
 # independent of each other and of the ASI's objects: all in one pool, waited for before the link
 pool = ThreadPoolExecutor(6)
-checks = [pool.submit(host_test, t) for t in (['test_costumes', 'test_arc', 'test_arc_link', 'test_parts', 'test_dxt', 'test_part_data', 'test_live', 'test_shader_pack', 'test_shader_merge', 'test_shader_key', 'test_shader_join', 'test_fallback_tone', 'test_outfit', 'test_stockings', 'test_wear', 'test_scene_cloth', 'test_figure', 'test_fit', 'test_briefs', 'test_figures'])]
+checks = [pool.submit(host_test, t) for t in (['test_costumes', 'test_keys', 'test_arc', 'test_arc_link', 'test_parts', 'test_dxt', 'test_part_data', 'test_live', 'test_shader_pack', 'test_shader_merge', 'test_shader_key', 'test_shader_join', 'test_fallback_tone', 'test_outfit', 'test_stockings', 'test_wear', 'test_scene_cloth', 'test_wet', 'test_figure', 'test_fit', 'test_briefs', 'test_figures'])]
 # the addresses, checked on the game's executables where there are any (src/resolve.h)
 games = [Path.home() / 'Games/SteamLibrary/steamapps/common/Resident Evil 6/BH6.exe', *sorted((Path.home() / 'Downloads/DepotDownloader').glob('re6-*/BH6.exe'))]
 def resolve_test():
@@ -48,7 +48,7 @@ for source in [mini / 'src/buffer.c', mini / 'src/hook.c', mini / 'src/trampolin
     out = build / (source.stem + '.o')
     subprocess.run(['i686-w64-mingw32-gcc', '-O2', prefix, '-c', '-I' + str(mini / 'include'), str(source), '-o', str(out)], check=True)
     objects.append(str(out))
-sources = [root / 'src' / n for n in ['main.cpp', 'game.cpp', 'mods.cpp', 'parts.cpp', 'cache.cpp', 'linked.cpp', 'panel.cpp', 'parts_panel.cpp', 'presets_panel.cpp', 'live.cpp', 'shader_synth.cpp', 'fallback_tone.cpp', 'outfit.cpp', 'wear.cpp', 'scene_cloth.cpp', 'figures.cpp', 'stockings_panel.cpp']] + [imgui / n for n in [
+sources = [root / 'src' / n for n in ['main.cpp', 'game.cpp', 'mods.cpp', 'parts.cpp', 'cache.cpp', 'linked.cpp', 'panel.cpp', 'wardrobe_tab.cpp', 'parts_panel.cpp', 'presets_panel.cpp', 'live.cpp', 'shader_synth.cpp', 'fallback_tone.cpp', 'outfit.cpp', 'wear.cpp', 'scene_cloth.cpp', 'tied_cloth.cpp', 'wet.cpp', 'figures.cpp', 'stockings_panel.cpp']] + [imgui / n for n in [
     'imgui.cpp', 'imgui_draw.cpp', 'imgui_tables.cpp', 'imgui_widgets.cpp', 'backends/imgui_impl_dx9.cpp', 'backends/imgui_impl_win32.cpp']]
 asi = dist / 'RE6.Wardrobe.asi'
 flags = ['-std=c++17', '-O2', prefix, *dev, '-Wall', '-Wextra', '-mstackrealign', '-msse2', '-mfpmath=sse',

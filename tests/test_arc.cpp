@@ -40,6 +40,12 @@ int main() {
     for (uint8_t b : big)
         s1 = (s1 + b) % 65521, s2 = (s2 + s1) % 65521;
     assert(z[z.size() - 4] == (uint8_t)(s2 >> 8) && z[z.size() - 1] == (uint8_t)s1);
+    const std::vector<uint8_t> top(70000, 0xff); // the largest sums there are
+    z = zlib_stored(top.data(), top.size()), s1 = 1, s2 = 0;
+    for (uint8_t b : top)
+        s1 = (s1 + b) % 65521, s2 = (s2 + s1) % 65521;
+    for (int i = 0; i < 4; i++)
+        assert(z[z.size() - 4 + i] == (uint8_t)((s2 << 16 | s1) >> (24 - 8 * i)));
     std::vector<uint8_t> empty = zlib_stored(nullptr, 0);
     assert(zlib_inflate(empty.data(), empty.size(), 0, out) && out.empty());
 
@@ -62,6 +68,17 @@ int main() {
     assert(zlib_inflate(file.data() + again[0].offset, again[0].packed, again[0].size, out) && out == fresh);
     // a failing read or write fails the rebuild; a replacement index out of range too
     assert(!arc_rebuild(e, {}, [](size_t, size_t, std::vector<uint8_t> &) { return false; }, write));
+    // the same with the data in a file of its own: the same table, and the file named where the data was
+    file.clear();
+    assert(arc_rebuild(e, rep, read, write));
+    const std::vector<uint8_t> packed = zlib_stored(fresh.data(), fresh.size()), plain = file;
+    ArcReplacement kept{{}, fresh.size(), "data.bin", packed.size()};
+    file.clear();
+    assert(!arc_rebuild(e, {{0, kept}}, read, write, [](const std::string &, size_t) { return false; }));
+    file.clear();
+    assert(arc_rebuild(e, {{0, kept}}, read, write, [&](const std::string &name, size_t n) {
+        return name == "data.bin" && n == packed.size() && write(packed.data(), n);
+    }) && file == plain);
     assert(!arc_rebuild(e, {{5, ArcReplacement{}}}, read, write));
 
     // TEX 0x9a: header fields, mip places, cut-short and wrong-version files refused

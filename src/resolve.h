@@ -11,12 +11,12 @@
 #include <vector>
 
 // Without Core the mod stays off; another group turns only its own feature off.
-enum class Group : uint8_t { Core, Textures, Models, Vertices, ShaderRows, NullGuard, Figures, Viewer, Reload, Chains, SceneCloth, Count };
+enum class Group : uint8_t { Core, Textures, Models, Vertices, ShaderRows, NullGuard, Figures, Viewer, Reload, Chains, SceneCloth, TiedCloth, Wet, Count };
 struct Addresses {
     uint32_t stageCostumes, preloadClass, createPlayer, loadResource, modelFlags, costumeVariant, setMaterial, release, gameInfo, mode, resourceManager,
         playerManager, renderer, textureObjectVtable, indexObjectVtable, keyHash, findShader, find64, bind, state, next, vertexBind, vertexNext,
         size7, size3, sizeNext, figureTable, letObjectsGo, loader, releaseGroup, notices, figureLeft, switchFigure, loadFigure, switchCall, loadCall, requestArchive, forgetResource,
-        attachChain, bodyPose, placeJoints, bodySetModel, bodyKill;
+        attachChain, bodyPose, placeJoints, bodySetModel, bodyKill, chainPair, chainWaits, wetJoints, afterMove;
     uint32_t modelDti, materialDti, textureDti, chainDti, chainCollisionDti, modelVtable, textureVtable;
     uint32_t timestamp;
     std::string missing[(int)Group::Count]; // what was not found, by group (empty: the feature is on)
@@ -120,6 +120,29 @@ static const Signature kSignatures[] = {
     {Group::SceneCloth, "chain: carried along", "80 be 35 03 00 00 00 74 ?? 8b 4c 24 3c 81 c1 c0 00 00 00 51 8d 86 f0 02 00 00 50 8b ce e8", Kind::Field, 0, nullptr},
     {Group::SceneCloth, "chain: a group's gravity", "f3 0f 59 57 30 f3 0f 11 94 24 ?? ?? 00 00 f3 0f 10 57 34 f3 0f 59 d0 f3 0f 11 94 24 ?? ?? 00 00 f3 0f 10 57 38 f3 0f 59 d0", Kind::Field, 0, nullptr},
     {Group::SceneCloth, "joint of an id", "8b 91 98 03 00 00 25 ff 00 00 00 0f b6 04 02 3b 81 90 03 00 00 73 ?? 8d 04 80 c1 e0 05 03 81 94 03 00 00", Kind::Field, 0, nullptr},
+    {Group::TiedCloth, "chainPair", "53 55 56 8b f1 8b 6e 0c 57 8b 7c 24 14 4d 33 db 8b 46 60 0f 57 c0 8d 14 98 8b 02 0f 2f 40 10 73 ?? 0f b6 48 0e", Kind::Function, 0, &Addresses::chainPair},
+    {Group::TiedCloth, "chainWaits", "81 ec 10 01 00 00 55 8b e9 8b 45 00 8b 50 6c 56 89 6c 24 08 ff d2 8b f0 89 74 24 0c 85 f6 0f 84 ?? ?? ?? ?? 53 57 bb 01 00 00 00 33 ff 88 9e 49 0e 00 00", Kind::Function, 0, &Addresses::chainWaits},
+    {Group::TiedCloth, "chain: groups", "8b 85 b4 00 00 00 8b 34 b8 8b 46 0c 32 d2", Kind::Field, 0, nullptr},
+    {Group::TiedCloth, "chain: a node's joint", "8b 48 60 8b 01 8b 40 04 8b 96 98 03 00 00 25 ff 00 00 00 0f b6 04 10 3d ff 00 00 00 74 ?? 8d 04 80 c1 e0 05 03 86 94 03 00 00", Kind::Field, 0, nullptr},
+    {Group::TiedCloth, "chain: a node's place", "80 7e 0a 00 57 89 4c 24 0c 0f 85 ?? ?? ?? ?? f3 0f 10 86 a0 00 00 00", Kind::Field, 0, nullptr},
+    {Group::TiedCloth, "chain: a group's marks", "8b 57 04 89 56 1c 8b 47 08 0f 57 c0 89 46 20 8b 4f 0c 89 4e 24 8b 57 10 89 56 28", Kind::Field, 0, nullptr},
+    {Group::TiedCloth, "chain: lengths, body's size", "f3 0f 10 86 84 00 00 00 f3 0f 10 8e 80 00 00 00 f3 0f 10 96 88 00 00 00 8b 4f 5c 8b 57 60 f3 0f 59 c0 f3 0f 59 c9 f3 0f 58 c8 f3 0f 59 d2 f3 0f 58 ca f3 0f 51 c1 f3 0f 59 81 ec 02 00 00", Kind::Field, 0, nullptr},
+    {Group::TiedCloth, "chain: what it lies on", "f6 47 1c 04 74 ?? 83 be bc 00 00 00 00 74 ?? 0f b6 86 aa 00 00 00", Kind::Field, 0, nullptr},
+    {Group::TiedCloth, "chain: whose body that is", "8b 8f 14 46 00 00 89 b9 c0 00 00 00", Kind::Field, 0, nullptr},
+    {Group::Wet, "wetJoints", "81 ec 94 00 00 00 53 56 8b f1 80 be ca 0e 00 00 00 57 75 05 e8 ?? ?? ?? ?? 8b ce e8 ?? ?? ?? ?? 8b 06 8b 90 0c 01 00 00 8b ce ff d2 8b 86 90 03 00 00", Kind::Function, 0, &Addresses::wetJoints},
+    {Group::Wet, "afterMove", "51 56 8b f1 8b 06 8b 50 5c ff d2 83 be 14 03 00 00 00 0f 84 ?? ?? ?? ?? 53 55 8d ae 10 03 00 00", Kind::Function, 0, &Addresses::afterMove},
+    {Group::Wet, "wet: an actor's hands", "81 c6 20 13 00 00 bf 02 00 00 00 8d 9b 00 00 00 00 8b 06 8b 50 40", Kind::Field, 0, nullptr},
+    {Group::Wet, "wet: an actor's next hand", "81 c6 c0 0e 00 00 4f 75 ?? 5f 5e 5b c2 04 00", Kind::Field, 0, nullptr},
+    {Group::Wet, "wet: zones", "83 be 34 2e 00 00 00 c7 44 24 4c 01 00 00 00", Kind::Field, 0, nullptr},
+    {Group::Wet, "wet: a joint's id and amount", "0f b6 99 93 00 00 00 3b da 75 ?? f3 0f 10 8e 38 2e 00 00 09 ae 2c 01 00 00 f3 0f 59 c8 f3 0f 2c d1 0f b6 d2 25 00 ff ff ff 0b c2 89 81 9c 00 00 00", Kind::Field, 0, nullptr},
+    {Group::Wet, "wet: a joint's parent", "0f b6 81 91 00 00 00 3d ff 00 00 00 74 ?? 8b 89 98 00 00 00 8d 04 80 c1 e0 05 03 81 94 03 00 00 c3", Kind::Field, 0, nullptr},
+    {Group::Wet, "material: of a model", "8b 86 18 01 00 00 c1 ea 0c 81 e2 ff 0f 00 00 8b 0c 90", Kind::Field, 0, nullptr},
+    {Group::Wet, "material: file and names", "8b 8e 14 01 00 00 57 8b 7c 24 0c 85 c9 74 ?? 8b 80 08 02 00 00 85 c0 74 ?? 8b 04 b8 8b 11 50 8b 42 44", Kind::Field, 0, nullptr},
+    {Group::Wet, "material: rows", "8b 79 18 33 f6 81 e7 ff 01 00 00 76 ?? 8b 49 38 8b 6c 24 10 8b 01 8b d0 80 e2 0f 80 fa 01", Kind::Field, 0, nullptr},
+    {Group::Wet, "material: numbers", "68 4c 21 2c 7b e8", Kind::Field, 0, nullptr},
+    {Group::Wet, "material file: by name", "8b 56 68 8b 52 18 8b 7c 24 0c 83 c2 04 39 3a 74 ?? 41 83 c2 3c 3b c8", Kind::Field, 0, nullptr},
+    {Group::Wet, "material file: rows", "8b 57 08 8b 47 18 8b 4f 34 52 25 ff 0f 00 00 50 51 8b ce e8", Kind::Field, 0, nullptr},
+    {Group::Wet, "material file: maps", "8b 71 0c 57 85 f6 74 ?? 8b 51 14 8b 7c 24 0c 8d a4 24 00 00 00 00 8b 4a 04 85 c9 74 ?? 39 b9 d4 00 00 00 74 ?? 40 83 c2 4c", Kind::Field, 0, nullptr},
 };
 static const size_t kHookBytes = 5;
 

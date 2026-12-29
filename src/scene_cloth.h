@@ -7,6 +7,7 @@
 #include <string>
 
 bool install_scene_cloth();
+bool install_tied_cloth(); // tied_cloth.cpp
 
 namespace scene_cloth {
 // The chain file a costume's archive brings for its body model `number`: named after the model, except that the second
@@ -21,6 +22,19 @@ inline std::string chain_path(int character, int number) {
 
 struct Vec { float x, y, z; };
 inline float apart(const Vec &a, const Vec &b) { return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)); }
+// The mark of chains that are columns of one cloth (mColGroup of the chain file, the column's number in mColType), and its tie
+// (tied_cloth.cpp): two points put back at the distance they were made at, each by half.
+static const uint32_t kSideBySide = 0x57444300; // "WDC"
+static const float kOpen = 0.7f; // of that, what columns two apart keep: with less the cloth crumples between her legs as she runs, with 0.85 it goes into them
+inline void tie(Vec &p, Vec &q, float made) {
+    const float is = apart(p, q), by = is > 1e-4f ? (is - made) / is / 2 : 0;
+    const Vec d = {(q.x - p.x) * by, (q.y - p.y) * by, (q.z - p.z) * by};
+    p = {p.x + d.x, p.y + d.y, p.z + d.z}, q = {q.x - d.x, q.y - d.y, q.z - d.z};
+}
+inline void keep_open(Vec &p, Vec &q, float made) {
+    if (apart(p, q) < made * kOpen)
+        tie(p, q, made * kOpen);
+}
 // Where a body stands and how: the hips, and seen from them two points beside them (their turn), the knees and the chest.
 static const int kSeen = 5;
 struct Stance { Vec hips, seen[kSeen]; };
@@ -31,18 +45,36 @@ static const float kLeap = 20, kLeapStopped = 3, kFar = 50;
 static const uint32_t kStop = 100, kAwake = 10; // ms without a frame; frames
 struct Watch {
     Stance last{};
-    uint32_t tick = 0, awake = 0;
-    bool known = false;
+    uint32_t tick = 0, awake = 0, run = 0; // run: frames since the first, a stop or a jump
+    bool known = false, playing = false;   // playing: the last jump came out of a scene that ran on, a cut, and more frames will follow
     bool jumped(const Stance &now, uint32_t ms) {
         awake = known && ms - tick > kStop ? kAwake : awake ? awake - 1 : 0;
+        run = known && ms - tick <= kStop ? run + 1 : 0;
         const float leap = awake ? kLeapStopped : kLeap;
         bool out = !known || apart(now.hips, last.hips) > (awake ? kLeapStopped : kFar);
         for (int i = 0; i < kSeen; i++)
             out = out || apart(now.seen[i], last.seen[i]) > leap;
         if (out)
-            awake = 0; // a scene that merely stumbled moves on: settled once
+            playing = run >= kAwake, run = 0, awake = 0; // a scene that merely stumbled moves on: settled once
         last = now, tick = ms, known = true;
         return out;
+    }
+};
+
+// How the cloth gets from its stiff pose to where it hangs after a jump ([Cutscene] ClothAtCuts): `all` steps, `first` in
+// the frame of the jump and `each` in those after it. All in one took a frame 16.7 ms in the game (2026-12-29). The first
+// frame is seen, and the next must not show the rest as a jerk: through the shots of e1090 WD-CP11's side locks were up to
+// 12 cm off after 60 steps and snapped back (seen in the game), its skirt 13; after 120 nothing is more than 3.
+static const uint32_t kSettle = 180; // from the stiff pose of e1090's kneeling the cloth is 0.3 cm off after 120, still after 180
+struct Settling { const char *name; uint32_t first, each, all; };
+static const Settling kSettlings[] = {{"Spread", 120, 30, kSettle}, {"Less", 60, 0, 60}, {"Once", kSettle, 0, kSettle}};
+struct Steps {
+    uint32_t left = 0;
+    // For this frame. `now`: all of them, where no more frames may come (Photo Mode's freeze).
+    uint32_t next(uint32_t most, bool now) {
+        const uint32_t n = now || left < most ? left : most;
+        left -= n;
+        return n;
     }
 };
 

@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <map>
 #include <random>
+#include <set>
 #include "../src/arc.h"
 #include "../src/arc_link.h"
 using Bytes = std::vector<uint8_t>;
@@ -89,5 +90,11 @@ int main() {
     }
     assert(!back.parse(game));
     assert(arclink::blob_name(big.data(), big.size()) != arclink::blob_name(big.data() + 1, big.size() - 1));
+    std::set<std::string> names; // of data one byte apart, wherever it is, or one longer
+    for (size_t i = 0; i < 100; i++) {
+        Bytes one(100, 3);
+        one[i] = 4, names.insert(arclink::blob_name(one.data(), 100)), names.insert(arclink::blob_name(one.data(), i));
+    }
+    assert(names.size() == 200);
     puts("test_arc_link: ok");
 }

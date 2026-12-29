@@ -1,6 +1,7 @@
 // RE6 Wardrobe: story costumes, costume mods and part colors for Resident Evil 6 Steam (BH6.exe, 2013 build). This file holds the
 // settings, input capture while the panel is open and the D3D9 Present/Reset chain (same structure as the other RE6 mods).
 #include "wardrobe.h"
+#include "keys.h"
 #include "resolve.h"
 #include "scene_cloth.h"
 #include <d3d9.h>
@@ -10,13 +11,14 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include "MinHook.h"
 #include "imgui.h"
 #include "imgui_impl_dx9.h"
 #include "imgui_impl_win32.h"
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
-const char *const kVersion = "RE6 Wardrobe 1.1.1";
+const char *const kVersion = "RE6 Wardrobe 1.2.0";
 static const unsigned kRendererDevice = 0x100;
 
 static CRITICAL_SECTION settingsLock, guiLock;
@@ -25,6 +27,7 @@ static std::map<int, std::string> modChoice; // settingsLock
 typedef std::vector<std::pair<std::string, std::string>> IniRows;
 static std::map<std::string, IniRows> sections; // settingsLock: [Parts ...], [Tint ...], [Panel], [Preset]
 static IniRows legacyParts;
+static std::atomic<bool> deborahOutfit{true}; // [Story] DeborahOutfit
 static std::atomic<bool> toneEnabled{true}; // [Cutscene] ToneFallback: the fallback shader drawn toned (fallback_tone.cpp)
 static std::atomic<int> toneBrightness{35}; // [Cutscene] Brightness: its albedo scale in percent
 static std::atomic<bool> shadersApprox{true}; // [Shaders] Approximate (no panel row: on unless the INI turns it off)
@@ -39,11 +42,15 @@ static struct FigureKey { // the figure viewer: the mod before or after the one 
     unsigned key; // 0: off
 } figureKeys[] = {{"PreviousModKey", -1, "-", VK_OEM_MINUS}, {"NextModKey", 1, "=", VK_OEM_PLUS}};
 static LONG panel = 0;
+static volatile LONG binding = kKeyNone, pressedKey = 0; // Settings tab: the shortcut waiting for its new key; the key pressed (window proc)
+static bool bindingTaken;
 static HWND gameWindow;
 static WNDPROC oldWndProc;
 static bool guiReady = false, guiAttempted = false, inputReady = false;
 
 void log_line(const char *line) {
+    static std::mutex writing; // two at once would write over each other
+    std::lock_guard<std::mutex> hold(writing);
     FILE *f = _wfopen(logPath, L"ab");
     if (f) {
         fprintf(f, "[%lu] %s\n", GetTickCount(), line);
@@ -56,12 +63,20 @@ bool tone_enabled() { return toneEnabled; }
 void set_tone_enabled(bool on) { toneEnabled = on; }
 int tone_brightness() { return toneBrightness; }
 void set_tone_brightness(int percent) { toneBrightness = percent < 5 ? 5 : percent > 200 ? 200 : percent; }
+static int clothAtCuts; // [Cutscene] ClothAtCuts: read once, at the start
+int cloth_at_cuts() { return clothAtCuts; }
 bool shaders_approx() { return shadersApprox; }
 std::wstring game_folder() { return folder; }
 uint8_t saved_story_choice(int c) { return c >= 0 && c < kCharacters ? storyChoice[c].load() : kGameDefault; }
 // The choice the game uses: none until every stage has full shader packages (shader_pack.h), else costumes from other
 // stages draw black or with missing parts.
-uint8_t story_choice(int c) { return story_shaders_ready() ? saved_story_choice(c) : kGameDefault; }
+bool deborah_outfit() { return deborahOutfit; }
+void set_deborah_outfit(bool on) {
+    deborahOutfit = on;
+    parts_changed(); // the files with her in them, made or left out
+}
+uint8_t chosen_costume(int c) { return story_shaders_ready() ? saved_story_choice(c) : kGameDefault; }
+uint8_t story_choice(int c) { return carrying_deborah(c) ? kGameDefault : chosen_costume(c); }
 void set_story_choice(int c, uint8_t costume) {
     if (c >= 0 && c < kCharacters && storyChoice[c].exchange(costume) != costume)
         parts_changed(); // a cutscene face's hair follows the costume worn (cutscene_hair)
@@ -155,26 +170,6 @@ static void find_image() {
 }
 
 // ---- INI (UTF-8, so mod folder names in any language survive) ----
-static unsigned parse_key(const char *name) {
-    if ((name[0] == 'F' || name[0] == 'f') && name[1]) {
-        int n = atoi(name + 1);
-        if (n >= 1 && n <= 24)
-            return VK_F1 + n - 1;
-    }
-    static const struct { char sign; unsigned key; } kSigns[] = {{'-', VK_OEM_MINUS}, {'=', VK_OEM_PLUS}, {'[', VK_OEM_4}, {']', VK_OEM_6}, {',', VK_OEM_COMMA}, {'.', VK_OEM_PERIOD}};
-    for (const auto &s : kSigns)
-        if (name[0] == s.sign && !name[1])
-            return s.key;
-    if (name[0] && !name[1] && isalnum((unsigned char)name[0]))
-        return (unsigned)toupper((unsigned char)name[0]);
-    if (name[0] == '0' && (name[1] == 'x' || name[1] == 'X')) {
-        char *end;
-        unsigned long v = strtoul(name, &end, 16);
-        if (!*end && v > 0 && v < 0xff)
-            return (unsigned)v;
-    }
-    return 0;
-}
 static std::string trim(std::string s) {
     while (!s.empty() && isspace((unsigned char)s.back()))
         s.pop_back();
@@ -213,7 +208,7 @@ static void load_settings() {
             continue;
         std::string key = trim(line.substr(0, eq)), value = trim(line.substr(eq + 1));
         if (section == "[keys]" && lower(key) == "panelkey") {
-            if (unsigned parsed = parse_key(value.c_str())) {
+            if (unsigned parsed = keys::parse(value.c_str())) {
                 panelKey = parsed;
                 snprintf(panelKeyName, sizeof panelKeyName, "%s", value.c_str());
             } else
@@ -222,7 +217,7 @@ static void load_settings() {
             for (FigureKey &k : figureKeys)
                 if (lower(key) == lower(k.setting)) {
                     const bool off = lower(value) == "off";
-                    const unsigned parsed = off ? 0 : parse_key(value.c_str());
+                    const unsigned parsed = off ? 0 : keys::parse(value.c_str());
                     if (off || parsed)
                         k.key = parsed, snprintf(k.name, sizeof k.name, "%s", value.c_str());
                     else
@@ -230,6 +225,8 @@ static void load_settings() {
                 }
         } else if (section == "[story]" && lower(key) == "method") {
             // 0.3.2 test builds wrote Method=class|archive; only the class switch remains
+        } else if (section == "[story]" && lower(key) == "deborahoutfit") {
+            deborahOutfit = atoi(value.c_str()) != 0;
         } else if (section == "[story]") {
             int c = character_by_key(key);
             if (c >= 0)
@@ -248,6 +245,10 @@ static void load_settings() {
             toneEnabled = atoi(value.c_str()) != 0;
         } else if (section == "[cutscene]" && lower(key) == "brightness") {
             set_tone_brightness(atoi(value.c_str()));
+        } else if (section == "[cutscene]" && lower(key) == "clothatcuts") {
+            for (const auto &s : scene_cloth::kSettlings)
+                if (lower(value) == lower(s.name))
+                    clothAtCuts = (int)(&s - scene_cloth::kSettlings);
         } else if (section == "[shaders]" && lower(key) == "approximate") {
             shadersApprox = atoi(value.c_str()) != 0;
         } else if (section == "[cache]" && lower(key) == "limitmb") {
@@ -261,11 +262,12 @@ void save_settings() {
     FILE *f = _wfopen(iniPath, L"wb");
     if (!f)
         return log_line("Could not write the INI");
-    fprintf(f, "[Keys]\r\n; Opens the panel: F1-F24 or a single letter/digit\r\nPanelKey=%s\r\n"
+    fprintf(f, "[Keys]\r\n; Opens the panel: F1-F24 or a single letter/digit (also in the panel: Settings, Shortcuts)\r\nPanelKey=%s\r\n"
                "; In the figure viewer, the previous and the next mod: the same keys, one of - = [ ] , . or off\r\nPreviousModKey=%s\r\nNextModKey=%s\r\n"
                "[Story]\r\n; Campaign costume per character: Game (the game's choice) or a costume name\r\n", panelKeyName, figureKeys[0].name, figureKeys[1].name);
     for (int c = 0; c < kCharacters; c++)
         fprintf(f, "%s=%s\r\n", kCharacterInfo[c].key, format_choice(c, storyChoice[c]).c_str());
+    fprintf(f, "; 1: Helena keeps her chosen costume while she carries Deborah (Leon 2-6)\r\nDeborahOutfit=%d\r\n", deborahOutfit.load() ? 1 : 0);
     fprintf(f, "[Mods]\r\n; Character.Costume=mod folder below Wardrobe\\_mods\r\n");
     for (const auto &m : mods)
         fprintf(f, "%s.%s=%s\r\n", kCharacterInfo[m.first >> 8].key, format_choice(m.first >> 8, m.first & 0xff).c_str(), m.second.c_str());
@@ -283,7 +285,9 @@ void save_settings() {
             fprintf(f, "%s=%s\r\n", r.first.c_str(), r.second.c_str());
     }
     fprintf(f, "[Cutscene]\r\n; 1: a surface the game has no shader for draws toned instead of full bright\r\nToneFallback=%d\r\n"
-               "; its brightness in percent (5-200)\r\nBrightness=%d\r\n", toneEnabled.load() ? 1 : 0, toneBrightness.load());
+               "; its brightness in percent (5-200)\r\nBrightness=%d\r\n"
+               "; how the cloth of outfits and costume mods falls into place when the camera cuts: Spread (over three frames), Less (least work, but hair and cloth can be seen falling), Once (in one frame, the most work)\r\nClothAtCuts=%s\r\n",
+            toneEnabled.load() ? 1 : 0, toneBrightness.load(), scene_cloth::kSettlings[clothAtCuts].name);
     fprintf(f, "[Shaders]\r\n; 1: story costumes without the Ultimate Shader Pack, drawn with approximate shaders\r\nApproximate=%d\r\n", shadersApprox.load() ? 1 : 0);
     fprintf(f, "[Cache]\r\n; Size limit of Wardrobe\\_cache in MB (0: no limit)\r\nLimitMB=%d\r\n", cache_limit_mb());
     fclose(f);
@@ -291,6 +295,36 @@ void save_settings() {
 
 // ---- Input capture while the panel is open ----
 static bool capturing() { return panel && gameWindow && GetForegroundWindow() == gameWindow; }
+// ---- A shortcut's new key (render thread) ----
+void start_binding(int shortcut) {
+    bindingTaken = false;
+    InterlockedExchange(&pressedKey, 0);
+    InterlockedExchange(&binding, shortcut);
+}
+int binding_key() { return binding; }
+bool binding_key_taken() { return bindingTaken; }
+static unsigned &key_of(int shortcut) { return shortcut == kKeyPanel ? panelKey : figureKeys[shortcut - kKeyPrevious].key; }
+static void bind_key(unsigned key) {
+    const int shortcut = binding;
+    if (key != keys::kEscape) {
+        if (!keys::bindable(key))
+            return;
+        for (int k = 0; k < kKeyCount; k++)
+            if (k != shortcut && key_of(k) == key)
+                return void(bindingTaken = true);
+        key_of(shortcut) = key;
+        snprintf(shortcut == kKeyPanel ? panelKeyName : figureKeys[shortcut - kKeyPrevious].name, sizeof panelKeyName, "%s", keys::name(key).c_str());
+        save_settings();
+    }
+    start_binding(kKeyNone);
+}
+void turn_off_key(int shortcut) {
+    if (shortcut == kKeyPanel)
+        return; // the panel would not open again
+    key_of(shortcut) = 0;
+    snprintf(figureKeys[shortcut - kKeyPrevious].name, sizeof figureKeys[0].name, "off");
+    save_settings();
+}
 typedef HRESULT(WINAPI *StateFn)(IDirectInputDevice8A *, DWORD, LPVOID);
 typedef HRESULT(WINAPI *DataFn)(IDirectInputDevice8A *, DWORD, LPDIDEVICEOBJECTDATA, LPDWORD, DWORD);
 static StateFn originalState[2];
@@ -298,7 +332,7 @@ static DataFn originalData[2];
 // The keyboard and the mouse are the panel's alone while the mouse is over it or it has the focus; a click outside it
 // gives them back to the game and the other mods. Set after each panel frame.
 static volatile LONG panelHolds = 1;
-static bool held_back() { return capturing() && panelHolds; }
+static bool held_back() { return capturing() && (panelHolds || binding != kKeyNone); }
 // The game and the other mods also ask for keys and mouse buttons directly: they get "not pressed". Wardrobe's own
 // calls (the panel key, ImGui) get the real state.
 extern "C" IMAGE_DOS_HEADER __ImageBase;
@@ -360,6 +394,11 @@ static bool install_input() {
     return okay;
 }
 static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
+    if (binding != kKeyNone && capturing() && (msg == WM_KEYDOWN || (msg == WM_SYSKEYDOWN && wp == VK_F10))) {
+        // while an IME (Hangul) takes the letters, wp says only that it did: the scan code has the key
+        InterlockedExchange(&pressedKey, wp == VK_PROCESSKEY ? (LONG)MapVirtualKeyA((lp >> 16) & 0xff, MAPVK_VSC_TO_VK) : (LONG)wp);
+        return 0;
+    }
     if (inputReady && guiReady && (msg == WM_KEYUP || msg == WM_KEYDOWN) && wp == panelKey)
         return 0;
     if (capturing()) {
@@ -373,14 +412,19 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
     return oldWndProc ? CallWindowProc(oldWndProc, window, msg, wp, lp) : DefWindowProc(window, msg, wp, lp);
 }
 static void poll_keys() {
-    static bool down = false;
+    static bool down = false, held[2];
+    if (binding != kKeyNone) {
+        if (const LONG key = InterlockedExchange(&pressedKey, 0))
+            bind_key((unsigned)key);
+        down = held[0] = held[1] = true; // held now: no press of the new key
+        return;
+    }
     bool now = !!(GetAsyncKeyState(panelKey) & 0x8000);
     if (now && !down && GetForegroundWindow() == gameWindow) {
         InterlockedExchange(&panel, !panel);
         log_line(panel ? "Settings panel opened" : "Settings panel closed");
     }
     down = now;
-    static bool held[2];
     for (int i = 0; i < 2; i++) {
         const bool pressed = figureKeys[i].key && (GetAsyncKeyState(figureKeys[i].key) & 0x8000);
         if (pressed && !held[i] && GetForegroundWindow() == gameWindow && !(panel && ImGui::GetIO().WantTextInput) && figure_viewer_active())
@@ -496,6 +540,7 @@ static HRESULT WINAPI present(IDirect3DDevice9 *device, const RECT *src, const R
     live_frame(device); // painted textures into the loaded ones, one per frame
     presets_frame();    // a shuffled preset draws again when the costume is loaded
     mods_frame();       // a shuffled mod is drawn for the next load once a load is over
+    wet_frame();        // how wet each costume is, after a change of what is worn
     LeaveCriticalSection(&guiLock);
     return originalPresent(device, src, dst, window, dirty);
 }
@@ -573,6 +618,8 @@ static DWORD WINAPI install(void *) {
     install_game_hooks();
     install_figure_viewer_hooks();
     install_scene_cloth();
+    install_tied_cloth();
+    install_wet();
     // Rows made from other materials may sample a texture this one lacks: the binding skips it instead of crashing.
     if (install_shader_rows())
         log_line(install_null_texture_guard() ? "Null texture guard on" : "Null texture guard: code differs; off");

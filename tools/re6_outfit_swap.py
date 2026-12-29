@@ -139,6 +139,8 @@ def swap(receiver, donor, donor_sets=(), receiver_sets=()):
     material variant}). The donor's material variants and textures come from its body archive, then its texture sets."""
     rbody, dbody = body_path(receiver), body_path(donor)
     rchains, dchains = chain_paths(receiver), chain_paths(donor)
+    if 0x0026e7ff not in rchains and 0x535d969f in rchains:  # the game has a CCL beside its chain
+        rchains[0x0026e7ff] = rchains[0x535d969f]
     donor_body = {}
     for e in donor:
         if is_body_file(e, dbody, dchains):

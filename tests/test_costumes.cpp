@@ -6,7 +6,7 @@
 
 int main() {
     // every section the panel writes is kept over a restart
-    for (const char *name : {"Preset", "Preset shuffle off", "Preset removed", "Stocking preset", "Stocking shuffle off", "Shuffle off", "Stockings", "Briefs", "Parts Ada A", "Tint Ada A @ Mod"})
+    for (const char *name : {"Preset", "Preset shuffle off", "Preset removed", "Stocking preset", "Stocking shuffle off", "Shuffle off", "Stockings", "Briefs", "Wet", "Parts Ada A", "Tint Ada A @ Mod"})
         assert(kept_section(name));
     assert(!kept_section("Costumes"));
     // class ids match the registrations in BH6.exe
@@ -19,6 +19,14 @@ int main() {
     assert(resolve_costume(0, 0x00, 0x02) == 0x00); // Leon has no 0x102 (Debola is Helena's)
     assert(resolve_costume(1, 0x00, 0x02) == 0x02);
     assert(resolve_costume(7, 0x00, 0x01) == 0x00);
+    // Deborah is in the body model of Helena's third costume alone
+    assert(carries_deborah(1, 0x02) && !carries_deborah(1, 0x00) && !carries_deborah(1, kGameDefault) && !carries_deborah(6, 0x02));
+    assert(clothes_of(1, 0x02, true, 0x10) == 0x10 && clothes_of(1, 0x02, false, 0x10) == 0x02 && clothes_of(1, 0x02, true, kGameDefault) == 0x02 && clothes_of(1, 0x00, true, 0x10) == 0x00);
+    // ... made from two stages before hers, in no other (chapter 3 begins at 204); the common packages say nothing of it
+    assert(deborah_stage("s0202.arc") == 1 && deborah_stage("s0279.arc") == 1 && deborah_stage("s0209.arc") == 1);
+    for (const char *other : {"s0105.arc", "s0210.arc", "s0200.arc", "s0201.arc", "s0203.arc", "s0204.arc", "s0206.arc", "s0207.arc", "s0250.arc", "s0272.arc", "s1202.arc"})
+        assert(deborah_stage(other) == 0);
+    assert(deborah_stage("s0006.arc") == -1 && deborah_stage("game.arc") == -1 && deborah_stage("s02x9.arc") == -1 && deborah_stage("s0209.arc2") == -1);
     // INI round trip
     assert(parse_choice(3, "canon") == 0x03 && format_choice(3, 0x03) == "Canon");
     assert(parse_choice(3, "Game") == kGameDefault && format_choice(3, kGameDefault) == "Game");
@@ -35,6 +43,11 @@ int main() {
     assert(a.character == 7 && a.costume == 0x02);
     a = parse_archive("uPlTex0420_3.arc");
     assert(a.character == 4 && a.costume == -1);
+    a = archive_owner("upltex0600_1.arc"); // the panel names whose files are made: Ada A's set, and one no costume has the digit of
+    assert(a.character == 6 && a.costume == 0x00);
+    a = archive_owner("uPlTex0690_0.arc");
+    assert(a.character == 6 && a.costume == -1);
+    assert(archive_owner("upl06adaa.arc").costume == 0x00 && archive_owner("fig50.arc").character < 0);
     assert(parse_archive("uPl0300InjArm.arc").character < 0);
     assert(parse_archive("uPlVoice00_veng.arc").character < 0);
     assert(parse_archive("uPl30Ellis.arc").character < 0);
@@ -55,6 +68,20 @@ int main() {
     assert(modinfo_name("\xef\xbb\xbfname=Red Dress\r\nauthor=x\r\n") == "Red Dress");
     assert(modinfo_name("addonfor = Pack\nname = Blue\n") == "Pack - Blue" && modinfo_name("author=x").empty());
     assert(modinfo_value("name=A\r\nstockings=yes\r\nwears=Ada.A", "stockings") == "yes");
+    assert(modinfo_version("version: 1") == "v1" && modinfo_version("1.0") == "v1.0" && modinfo_version("v1.0") == "v1.0" && modinfo_version("Alpha") == "Alpha" && modinfo_version("Version").empty() && modinfo_version("").empty());
+    // a load is an open with the player made after it, or the player alone (a checkpoint: nothing changed, nothing read)
+    CostumeLoads loads;
+    loads.open(1), loads.made(1);
+    assert(loads.of(1) == 1 && loads.of(2) == 0);
+    loads.made(1);
+    assert(loads.of(1) == 2);
+    loads.open(1), loads.open(1), loads.made(1), loads.made(2);
+    assert(loads.of(1) == 4 && loads.of(2) == 1);
+    assert(shuffle_outfit("<outfit> Ada.Omake00") && !shuffle_outfit("original") && !shuffle_outfit("Red"));
+    const auto lines = modinfo_rows("\xef\xbb\xbfname=A\r\nPart.Hat trim = on 1,2,3 80 hide\r\n; a note\r\nTint.data\\x_BM=1 1 1 1\r\nWetness=40");
+    assert(lines.size() == 4 && lines[1].first == "Part.Hat trim" && lines[1].second == "on 1,2,3 80 hide" && lines[2].first == "Tint.data\\x_BM" && lines[3].second == "40");
+    assert(percent_value("40") == 40 && percent_value(" 40 %") == 40 && percent_value("0") == 0 && percent_value("140") == 100 && percent_value("-3") == 0);
+    assert(percent_value("") == -1 && percent_value("wet") == -1 && percent_value("40.5") == -1 && percent_value("40 % x") == -1);
     assert(modinfo_value("stockings=yes\r\nstocking=on 1,2,3 30 tights B=sheer;;1\r\n", "stocking") == "on 1,2,3 30 tights B=sheer;;1");
     assert(modinfo_value("body=Sherry\r\nfigure=150,95,105,110,100\r\n", "figure") == "150,95,105,110,100");
     assert(modinfo_value("name=A\r\nWears = Ada.A\r\n", "wears") == "Ada.A" && modinfo_value("name=A", "wears").empty());

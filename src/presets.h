@@ -100,8 +100,8 @@ inline bool preset_name_valid(const std::string &name) {
 }
 // "(shuffle)": another preset at every load of the costume (RE5); shown in the list, kept in [Preset] like a name.
 static const char *const kPresetShuffle = "(shuffle)";
-// A load since the last look (the costume's body archive opened again): draw. The first look only takes the count, and
-// so does the open figure loaded again to show a change made in the panel (reload): the look chosen there stays.
+// A load since the last look (CostumeLoads): draw. The first look only takes the count (the INI has the last game's draw),
+// and so does the open figure loaded again to show a change made in the panel (reload): the look chosen there stays.
 inline bool preset_shuffle_due(bool seen, unsigned before, unsigned now, bool reload) { return seen && now != before && !reload; }
 // "Random": one of the presets, never the one shown now when there are two or more; empty without presets.
 inline std::string preset_random(const std::vector<std::string> &list, const std::string &shown, unsigned draw) {

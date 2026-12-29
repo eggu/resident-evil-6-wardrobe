@@ -61,6 +61,21 @@ inline std::string tint_controls_format(const float color[3],float brightness,fl
     return std::string(value)+(paint?" paint":"");
 }
 
+// A costume's tints: the player's rows (texture path, controls) and, of the textures without one, those the worn mod brings (modinfo.ini Tint.<texture>=).
+inline std::vector<std::pair<std::string,std::string>> tint_rows(std::vector<std::pair<std::string,std::string>> rows,const std::vector<std::pair<std::string,std::string>> &brought) {
+    const auto same=[](const std::string &a,const std::string &b) {
+        if(a.size()!=b.size()) return false;
+        for(size_t i=0;i<a.size();i++) if(tolower((unsigned char)a[i])!=tolower((unsigned char)b[i])) return false;
+        return true;
+    };
+    const size_t own=rows.size();
+    for(const auto &b:brought) {
+        bool set=false;
+        for(size_t i=0;i<own;i++) set=set || same(rows[i].first,b.first);
+        if(!set) rows.push_back(b);
+    }
+    return rows;
+}
 // INI section of a costume's tints; keys are texture paths, values the controls.
 inline std::string tint_section(const std::string &character, const std::string &costume) { return "Tint " + character + "/" + costume; }
 // Splits a "key=value" line.

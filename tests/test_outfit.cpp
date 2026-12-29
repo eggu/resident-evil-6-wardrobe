@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdio>
 #include "../src/figure.h"
+#include "../src/passenger.h"
 
 using namespace outfit;
 
@@ -426,6 +427,68 @@ int main() {
         const auto plan = outfit::merge_archives(base, over);
         assert(plan.size() == 4 && plan[0].source == 1 && plan[0].index == 0 && plan[1].source == 0 && plan[1].index == 1);
         assert(plan[2].source == 0 && plan[2].index == 2 && plan[3].source == 1 && plan[3].index == 1);
+    }
+    { // Deborah in another outfit's body: her bone (240, on bone 2) and mesh, where they were on that bone; the outfit's own 240 renamed
+        const size_t bones = 0x80, binds = bones + 88 * 3;
+        auto body = [&](uint8_t third, float shift) { // the third bone at `shift` right of the second, its bind turned a quarter about y
+            std::vector<uint8_t> d = model();
+            put<uint8_t>(d, bones + 1, 255), put<uint8_t>(d, bones + 25, 0), put<uint8_t>(d, bones + 48, third), put<uint8_t>(d, bones + 49, 1);
+            put<float>(d, bones + 48 + 12, shift);
+            const float turned[2][3][3] = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, {{0, 0, -1}, {0, 1, 0}, {1, 0, 0}}};
+            for (size_t b = 0; b < 3; b++)
+                for (size_t c = 0; c < 3; c++) {
+                    const auto &r = turned[b == 2];
+                    for (size_t k = 0; k < 3; k++)
+                        put<float>(d, binds + b * 64 + k * 16 + c * 4, 32.767f * r[k][c]);
+                    const float at[3] = {-10 - (b == 2 ? shift : 0), 130, -10}; // the box's corner less the bone's place
+                    put<float>(d, binds + b * 64 + 48 + c * 4, at[0] * r[0][c] + at[1] * r[1][c] + at[2] * r[2][c]);
+                }
+            return d;
+        };
+        std::vector<uint8_t> from = body(240, 3), outfit = body(240, 1);
+        for (size_t k = 0; k < 3; k++) // the outfit's box is elsewhere and coarser
+            put<float>(outfit, 0x50 + k * 4, k == 1 ? 100.0f : -40.0f), put<float>(outfit, binds + k * 20, 131.068f);
+        auto chains = [](std::vector<uint16_t> ids) {
+            std::vector<uint8_t> d(60 + ids.size() * (80 + 96), 0);
+            memcpy(d.data(), "CTC\0", 4);
+            put<uint32_t>(d, 16, (uint32_t)ids.size()), put<uint32_t>(d, 20, (uint32_t)ids.size());
+            for (size_t i = 0; i < ids.size(); i++)
+                put<uint32_t>(d, 60 + i * 80, 1), put<uint16_t>(d, 60 + ids.size() * 80 + i * 96, ids[i]);
+            return d;
+        };
+        const char *hers = "data\\chara\\em\\em4510\\model\\em4510_01body_A_BM";
+        passenger::Body made{outfit, mrl(0x11111111, "data\\own_BM"), chains({0x1f0}), std::vector<uint8_t>(16 + 64, 0)};
+        put<uint16_t>(made.ccl, 16 + 4, 240);
+        std::string why;
+        assert(passenger::carry(made, from, mrl(0x11111111, hers), chains({120, 240}), why));
+        Model a, b;
+        Mrl m;
+        assert(a.parse(from) && b.parse(made.model) && m.parse(made.mrl) && b.meshes == 2 && b.materials == 2 && m.mats == 2);
+        assert(b.boneIds.size() == 4 && b.boneIds[2] == 249 && b.boneIds[3] == 240 && made.model[bones + 3 * 24 + 1] == 1);
+        assert(m.find(b.material_hash(1)) == 1 && m.material_textures(1)[0] == hers && b.material_hash(1) != 0x11111111);
+        auto on_bone = [](const Model &x, uint32_t mesh, uint32_t v, size_t bone, double (&out)[3]) { // a corner as the bone holds it
+            const size_t at = x.vb + rd<uint32_t>(x.d, x.row(mesh) + 16) + v * 28, w = 0x80 + 88 * x.boneIds.size() + bone * 64;
+            for (size_t c = 0; c < 3; c++) {
+                out[c] = rd<float>(x.d, w + 48 + c * 4);
+                for (size_t k = 0; k < 3; k++)
+                    out[c] += rd<int16_t>(x.d, at + k * 2) / 32767.0 * rd<float>(x.d, w + k * 16 + c * 4);
+            }
+            return x.d[at + 16];
+        };
+        for (uint32_t v = 0; v < 4; v++) {
+            double p[3], q[3];
+            const size_t was = v < 2 ? 1 : 2, now = v < 2 ? 1 : 3;
+            assert(on_bone(a, 0, v, was, p) == was && on_bone(b, 1, v, now, q) == now);
+            if (now == 3)
+                for (size_t k = 0; k < 3; k++)
+                    assert(std::fabs(p[k] - q[k]) < 0.01);
+        }
+        passenger::Chains c;
+        assert(c.parse(made.chain) && c.all.size() == 2 && rd<uint16_t>(c.all[0].second, 0) == 0x1f9 && rd<uint16_t>(c.all[1].second, 0) == 240);
+        assert(rd<uint16_t>(made.ccl, 16 + 4) == 249 && passenger::half_of(1) == 0x3c00 && passenger::half_of(37) == 0x50a0 && passenger::half_of(0) == 0);
+        passenger::Body none{outfit, mrl(0x11111111, "data\\own_BM"), {}, {}}; // clothes without a chain get hers alone; a costume without her, nothing
+        assert(passenger::carry(none, from, mrl(0x11111111, hers), chains({120, 240}), why) && none.chain.size() == 60 + 176);
+        assert(!passenger::carry(none, outfit, mrl(0x11111111, "data\\own_BM"), chains({120}), why));
     }
     puts("outfit ok");
 }

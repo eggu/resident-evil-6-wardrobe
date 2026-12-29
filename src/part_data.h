@@ -15,9 +15,11 @@
 //   Hide=face                                     and what is on the face (glasses, an eye patch): never by itself
 //   Hide=cover                                    and one with no whole hair or face under it: only while the outfit's is seen in its place
 //                                                 (of two parts of one map that can each be hidden, each hides its own label's meshes)
+//   Hidden=1                                      a part that can be hidden starts hidden, until its row says otherwise (a group's: its members)
 //   Move=x,y,z                                    and this one move them (a hat): the point they turn and grow round, cm
 //   Fit=<Character[.Costume]> <up,ahead,tilt,size>  where they sit on that wearer (none: where they were made)
 // The panel's state, [Parts <Character>/<Costume>] <part name> = on|off r,g,b [opacity%] [at=up,ahead,tilt,size] [hide].
+// A costume mod's modinfo.ini can bring such a row (Part.<name>=, as in a saved preset): the part's state while it has none.
 #pragma once
 #include <algorithm>
 #include <cctype>
@@ -48,9 +50,10 @@ struct PartDef {
     bool onHead = false;   // Hide=head, face or cover: its meshes are the head archives', not the body's
     bool stays = false;    // Hide=face: under an outfit's hat too
     bool covers = false;   // Hide=cover (parts.h hidden_maps)
-    bool away = false;     // hidden until its row says otherwise: an outfit has something in its place (outfit_parts)
+    bool away = false;     // hidden until its row says otherwise: an outfit has something in its place (outfit_parts), or Hidden=1
     bool movable = false;  // Move=: and move them
     float pivot[3] = {0, 0, 0};
+    std::string start; // the row the worn mod brings (start_parts), empty: none
     std::vector<std::pair<std::string, PartPlace>> fits; // Fit=: "Helena" or "Helena.Usa" -> its place on her
 };
 static const char *const kSkinGroup = "skin"; // RE5: the skin parts, shown only while the costume is the game's own
@@ -150,6 +153,8 @@ inline std::vector<PartDef> parts_parse(const std::string &text) {
         else if (key == "hide")
             out.back().covers = value == "cover", out.back().stays = value == "face", out.back().onHead = value == "head" || out.back().stays || out.back().covers,
             out.back().hideable = value == "1" || (out.back().onHead && !out.back().covers);
+        else if (key == "hidden")
+            out.back().away = value == "1";
         else if (key == "move") {
             float *v = out.back().pivot;
             char tail;
@@ -163,6 +168,8 @@ inline std::vector<PartDef> parts_parse(const std::string &text) {
                 out.back().fits.emplace_back(words[0], p);
         }
     }
+    for (PartDef &d : out) // Hidden= is of parts that can be hidden, and a group's row stands for its members
+        d.away = d.hideable && (d.away || std::any_of(out.begin(), out.end(), [&](const PartDef &g) { return g.away && g.hideable && g.textures.empty() && g.name == d.group; }));
     return out;
 }
 // An outfit's parts (parts.cpp part_defs): the receiver's and the donor's merged by name (their textures together),
@@ -191,7 +198,7 @@ inline std::vector<PartDef> outfit_parts(const std::vector<PartDef> &own, const 
             if (side && p.onHead)
                 continue;
             if (!side && p.onHead) {
-                p.hideable = p.hideable || crowned, p.away = crowned && !p.stays;
+                p.hideable = p.hideable || crowned, p.away = p.away || (crowned && !p.stays);
                 p.name = named(p.name) ? "costume " + p.name : p.name;
             } else if (!side && !p.textures.empty()) {
                 p.textures.erase(std::remove_if(p.textures.begin(), p.textures.end(), [&](const PartTexture &t) { return hats.count(part_low(t.path)) > 0; }), p.textures.end());
@@ -206,7 +213,7 @@ inline std::vector<PartDef> outfit_parts(const std::vector<PartDef> &own, const 
             auto same = std::find_if(all.begin(), all.end(), [&](const PartDef &q) { return q.name == p.name; });
             if (same != all.end()) {
                 same->textures.insert(same->textures.end(), p.textures.begin(), p.textures.end());
-                same->hideable = same->hideable || p.hideable;
+                same->hideable = same->hideable || p.hideable, same->away = same->away || p.away;
                 same->group = p.group.empty() ? same->group : p.group;
                 if (p.movable)
                     same->movable = true, std::copy(p.pivot, p.pivot + 3, same->pivot), same->fits = p.fits;
@@ -348,12 +355,31 @@ inline PartPlace part_place(const PartDef &d, const PartState &s, const std::str
     out.up = fit.up + s.place.up, out.ahead = fit.ahead + s.place.ahead, out.tilt = fit.tilt + s.place.tilt, out.size = fit.size * s.place.size / 100;
     return out;
 }
-// A part's state with no row: off, at its default color, and drawn unless an outfit has something in its place.
+// A part's state with no row: as the worn mod has it, else off, at its default color, and drawn unless an outfit has something in its place.
 inline PartState part_default(const PartDef &d) {
-    PartState s;
+    PartState s, own;
     std::copy(d.color, d.color + 3, s.rgb);
     s.hidden = d.away;
-    return s;
+    if (d.start.empty() || !part_state_parse(d.start.c_str(), own.on, own.rgb, &own.opacity, &own.hidden, &own.place))
+        return s;
+    own.hidden = own.hidden && d.hideable;
+    own.place = d.movable ? own.place : PartPlace();
+    return own;
+}
+// Whether a part looks other than that; a color it does not show is no change.
+inline bool part_changed(const PartDef &d, const PartState &now) {
+    PartState own = part_default(d);
+    if (!own.on && !now.on)
+        std::copy(now.rgb, now.rgb + 3, own.rgb), own.opacity = now.opacity;
+    return part_state_format(now.on, now.rgb, now.opacity, now.hidden, now.place) != part_state_format(own.on, own.rgb, own.opacity, own.hidden, own.place);
+}
+// The rows a mod brings (part name, row) onto its parts; a group's row stands for its members, as the player's does.
+inline void start_parts(std::vector<PartDef> &defs, const std::vector<std::pair<std::string, std::string>> &rows) {
+    for (PartDef &d : defs)
+        for (const std::string &name : {d.group, d.name})
+            for (const auto &r : rows)
+                if (!name.empty() && part_low(r.first) == part_low(name))
+                    d.start = r.second;
 }
 // The states from a costume's INI rows (name, value): a part's own row, else its group's (RE5's rule), else part_default.
 // `hair`: the row a worn mod brings for the wearer's hair, while she has none.
@@ -375,7 +401,7 @@ inline std::vector<PartState> part_states_from(const std::vector<PartDef> &defs,
             text = &hair;
         if (text && !part_state_parse(text->c_str(), s.on, s.rgb, &s.opacity, &s.hidden, &s.place))
             s = part_default(d);
-        s.hidden = s.hidden && d.hideable;
+        s.hidden = (text == &hair ? part_default(d).hidden : s.hidden) && d.hideable; // that row is only of its color
         s.place = d.movable ? s.place : PartPlace();
         out.push_back(s);
     }
@@ -395,9 +421,10 @@ inline std::vector<PartState> hair_states(const std::vector<PartDef> &from, cons
 // The row a reset leaves for a part: none (empty), or its default's while its group has a row, which would otherwise
 // stand for it again.
 inline std::string part_reset_row(const PartDef &d, const std::vector<std::pair<std::string, std::string>> &rows) {
+    const PartState s = part_default(d);
     for (const auto &r : rows)
         if (!d.group.empty() && r.first == d.group)
-            return part_state_format(false, d.color, 1, d.away);
+            return part_state_format(s.on, s.rgb, s.opacity, s.hidden, s.place);
     return {};
 }
 // The layers a texture gets from the parts that use it, in data order: a part that is on with some opacity.

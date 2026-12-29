@@ -468,9 +468,22 @@ inline bool patch(std::vector<uint8_t> &tex, const std::string &path, const std:
     return tex = std::move(out), true;
 }
 // Every such map in one archive's entries, as new data, with the wearer's own `skin` file on it if there is one. Just before the archive is written: a map is 11 MB, and the
-// body and each texture set hold it.
-template <typename Unpack> inline bool tone_entries(std::vector<outfit::PlanEntry> &entries, const Fits &fits, const Unpack &unpack,
-                                                            const std::vector<uint8_t> &skin = {}) {
+// body and each texture set hold it. `kept`: those made before, by what they were made of (`name(source, index)`: the packed file's), for the
+// body, its texture sets and both hands bring the same ones.
+// `store(packed data, file)` puts one in a file of its own, if it can: then neither the entry nor `kept` holds it.
+struct TonedMap { // no size: worn as it is
+    std::vector<uint8_t> data;
+    std::string file;
+    size_t length = 0, size = 0;
+    void put(outfit::PlanEntry &e) const {
+        if (size)
+            e.source = -1, e.data = data, e.file = file, e.length = length, e.entry.size = size;
+    }
+};
+typedef std::map<std::string, TonedMap> Toned;
+template <typename Unpack> inline bool tone_entries(std::vector<outfit::PlanEntry> &entries, const Fits &fits, const Unpack &unpack, const std::vector<uint8_t> &skin = {},
+                                                    Toned *kept = nullptr, const std::function<std::string(int, size_t)> &name = nullptr,
+                                                    const std::function<bool(const std::vector<uint8_t> &, std::string &)> &store = nullptr) {
     for (outfit::PlanEntry &e : entries) {
         float gain[3];
         const std::string low = e.entry.type == kTexType ? lower(e.entry.path) : std::string();
@@ -478,6 +491,17 @@ template <typename Unpack> inline bool tone_entries(std::vector<outfit::PlanEntr
         const bool body = !skin.empty() && (toned || low.find("\\pl0510_21_body_") != std::string::npos); // its _NM and _MM too
         if (!toned && !body)
             continue;
+        std::string key = kept && e.source >= 0 ? name(e.source, e.index) : "";
+        if (!key.empty()) {
+            key += "|" + low + "|" + std::to_string(fits.first) + "," + std::to_string(fits.second) + "," + std::to_string(skin.size());
+            for (int i = 0; i < 3 && toned; i++)
+                key += "," + std::to_string(gain[i]);
+            const auto hit = kept->find(key);
+            if (hit != kept->end()) {
+                hit->second.put(e);
+                continue;
+            }
+        }
         std::vector<uint8_t> tex;
         if (e.source >= 0 && !unpack(e.source, e.index, tex))
             return false;
@@ -487,8 +511,22 @@ template <typename Unpack> inline bool tone_entries(std::vector<outfit::PlanEntr
         const bool patched = body && patch(tex, e.entry.path, skin, own); // in the map's own tone, so before it
         for (int i = 0; i < 3 && toned; i++)
             gain[i] /= own[i]; // the row is of the game's own map
-        if ((toned && tone(tex, gain)) || patched) // another format: worn as it is
-            e.source = -1, e.data = std::move(tex);
+        if (!(toned && tone(tex, gain)) && !patched) // another format: worn as it is
+            tex.clear();
+        TonedMap made;
+        made.size = tex.size();
+        if (store && made.size) {
+            const std::vector<uint8_t> packed = zlib_stored(tex.data(), tex.size());
+            if (store(packed, made.file))
+                made.length = packed.size(), tex.clear();
+        }
+        made.data = std::move(tex);
+        made.put(e);
+        if (!key.empty())
+            try {
+                kept->emplace(key, std::move(made));
+            } catch (const std::bad_alloc &) { // no room to keep it: made again for the next archive
+            }
     }
     return true;
 }

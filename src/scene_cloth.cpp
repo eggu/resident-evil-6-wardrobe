@@ -6,7 +6,7 @@
 // An event stops the chains' own line of units for as long as it plays (0x544540), so the body's pose has them worked out
 // each frame. The schedules of the scenes played in a stage bring the body's chain themselves: ours is let go there.
 // A scene is many shots, and Photo Mode moves its timeline: where the pose jumps, the cloth's points are put on the new
-// pose and worked out until the cloth hangs, within the frame, by the solver's own count of steps to make up for.
+// pose and worked out until the cloth hangs, within a few frames, by the solver's own count of steps to make up for.
 // The figure viewer's bodies are of the same kind: there the cloth moves as scene_cloth.h has it, or not at all ([Panel] FigureCloth).
 #include "wardrobe.h"
 #include "resolve.h"
@@ -36,7 +36,6 @@ static const unsigned kBodyPlace = 0xc0, kFall = 0x30;   // a body's own matrix;
 static const unsigned kLink = 0x14, kBefore = 0x48, kAfter = 0x4c, kLinked = 0x50; // a group's first link; the links of one joint, the joint
 static const unsigned kJointState = 0x90, kPlaced = 0x20;                           // the joint pass leaves such a joint where it is
 static const unsigned kKill = 0x3c / 4, kSwitch = 0x48 / 4;
-static const uint32_t kSettle = 180; // steps: from the stiff pose of e1090's kneeling the cloth is 0.3 cm off after 120, still after 180
 
 struct Cloth {
     BYTE *chain;
@@ -45,6 +44,7 @@ struct Cloth {
     std::vector<Vec> pull = {}; // each group's gravity, as the chain file has it
     bool figure = false, known = false; // the viewer's body, for good; `was` holds something
     float was[16] = {};                 // its place at the step before the last
+    scene_cloth::Steps steps = {};      // of its settling, for the frames to come
 };
 static std::mutex clothLock;
 static std::map<BYTE *, Cloth> clothes; // by body
@@ -232,7 +232,20 @@ static bool doubled(const BYTE *chain) {
     }
     return false;
 }
-// The cloth from its stiff pose to where it hangs, in the pose the body has now.
+// The steps of its settling the cloth takes in this frame: 0 leaves the solver to its own clock. `jump`: they begin anew.
+static uint32_t steps_now(BYTE *body, bool jump) {
+    std::lock_guard<std::mutex> hold(clothLock);
+    auto it = clothes.find(body);
+    if (it == clothes.end())
+        return 0;
+    Cloth &c = it->second;
+    const scene_cloth::Settling &how = scene_cloth::kSettlings[cloth_at_cuts()];
+    const bool now = jump ? !c.watch.playing || c.figure : GetTickCount() - c.watch.tick > scene_cloth::kStop;
+    if (jump)
+        c.steps.left = now ? scene_cloth::kSettle : how.all;
+    return c.steps.next(jump ? how.first : how.each, now);
+}
+// The cloth from its stiff pose towards where it hangs, in the pose the body has now.
 static void settle(BYTE *body, BYTE *chain) {
     const uint8_t kLimbs[] = {6, 11, 16, 20}; // upper arms, thighs: turned by the limbs' IK once a frame, not in their motion's values
     BYTE *limbs[4] = {}, was[4] = {};
@@ -244,9 +257,19 @@ static void settle(BYTE *body, BYTE *chain) {
     on(chain, 0);
     places(body); // the cloth's bones as the motion has them, stiff
     on(chain, 1); // its points start there, at rest
-    *(uint32_t *)(chain + kSteps) = kSettle;
+    const uint32_t steps = *(uint32_t *)(chain + kSteps) = steps_now(body, true);
     chain[kSolved] = chain[kRestart] = chain[kCarry] = 0;
+    LARGE_INTEGER second, from_, to;
+    QueryPerformanceFrequency(&second), QueryPerformanceCounter(&from_);
     places(body);
+    QueryPerformanceCounter(&to);
+    static std::atomic<float> slowest{0}; // told when it takes longer than any before by a half: a few lines at most
+    const float ms = 1000.0f * (to.QuadPart - from_.QuadPart) / second.QuadPart;
+    if (ms > slowest * 1.5f) {
+        char line[96];
+        snprintf(line, sizeof line, "Cloth at a cut: %u steps in the frame, %.1f ms", steps, ms);
+        slowest = ms, log_line(line);
+    }
     for (int i = 0; i < 4; i++)
         if (limbs[i])
             limbs[i][kJointState] = was[i];
@@ -260,8 +283,11 @@ static void THISCALL pose(BYTE *body) {
         static std::once_flag told;
         std::call_once(told, [] { log_line("A scene moves a body's cloth itself: its chain is left to it"); });
     }
-    if (chain)
+    if (chain) {
         chain[kSolved] = 0, carry(body); // solved: as its own move does (0x13b8c9e), which an event stops
+        if (const uint32_t steps = steps_now(body, false))
+            *(uint32_t *)(chain + kSteps) = steps;
+    }
     originalPose(body);
     if (chain && jumped(body))
         settle(body, chain), rest(body);

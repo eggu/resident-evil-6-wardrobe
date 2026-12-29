@@ -130,9 +130,11 @@ struct Index {
 // The name of new data's own file: "data.<two hashes of it>.<size>.bin".
 inline std::string blob_name(const uint8_t *p, size_t n) {
     uint64_t a = 14695981039346656037ull, b = 0x9e3779b97f4a7c15ull;
-    for (size_t i = 0; i < n; i++) {
-        a = (a ^ p[i]) * 1099511628211ull;
-        b = (b + p[i]) * 0xd6e8feb86659fd93ull, b ^= b >> 32;
+    for (size_t i = 0; i < n; i += 8) { // eight bytes at once: a texture is 11 MB
+        uint64_t v = 0;
+        memcpy(&v, p + i, n - i < 8 ? n - i : 8);
+        a = (a ^ v) * 1099511628211ull, a ^= a >> 32;
+        b = (b + v) * 0xd6e8feb86659fd93ull, b ^= b >> 32;
     }
     char name[80];
     snprintf(name, sizeof name, "data.%016llx%016llx.%llu.bin", (unsigned long long)a, (unsigned long long)b, (unsigned long long)n);
